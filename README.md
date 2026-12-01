@@ -4,7 +4,7 @@
 
 69 presets, per-character/word/line timing, sliders with custom values, stacked animations, a single spring-back bounce, and a live preview canvas.
 
-![Version](https://img.shields.io/badge/version-1.8.0--Beta-4F9DFF?style=flat-square)
+![Version](https://img.shields.io/badge/version-1.8.0-4F9DFF?style=flat-square)
 ![Host](https://img.shields.io/badge/host-EffectCraft-2b2b2b?style=flat-square)
 ![Presets](https://img.shields.io/badge/presets-69-F2C744?style=flat-square)
 ![License](https://img.shields.io/badge/license-MIT-3DA639?style=flat-square)

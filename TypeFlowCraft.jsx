@@ -2,7 +2,7 @@
 // Copyright (c) 2026 dezuhan (https://github.com/dezuhan)
 
 /*
-    TypeFlowCraft 1.8.0-Beta for EffectCraft (and Adobe After Effects)
+    TypeFlowCraft 1.8.0 for EffectCraft (and Adobe After Effects)
 
     A TypeFlow-style text animation panel with 69 presets. Pick a preset (or
     build a custom animation), choose how the text is split (characters,
@@ -30,7 +30,7 @@
 */
 
 (function TypeFlowCraft(host) {
-    var NAME = "TypeFlowCraft", VERSION = "1.8.0-Beta", SECTION = "TypeFlowCraft";
+    var NAME = "TypeFlowCraft", VERSION = "1.8.0", SECTION = "TypeFlowCraft";
     var PREFIX = "TypeFlowCraft - ";
     var MAX_SELECTORS_HARD = 240;
 
