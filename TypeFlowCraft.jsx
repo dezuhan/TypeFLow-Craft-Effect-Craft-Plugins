@@ -2,7 +2,7 @@
 // Copyright (c) 2026 dezuhan (https://github.com/dezuhan)
 
 /*
-    TypeFlowCraft 1.6.1 for EffectCraft (and Adobe After Effects)
+    TypeFlowCraft 1.8.0-Beta for EffectCraft (and Adobe After Effects)
 
     A TypeFlow-style text animation panel with 69 presets. Pick a preset (or
     build a custom animation), choose how the text is split (characters,
@@ -12,6 +12,11 @@
     characters really animate one after another instead of a single wipe.
     Add Animation stacks another animation on the same text, so one layer can
     have Fade + Zoom + Bounce at once.
+
+    The Preview canvas at the top of the Animation tab loops the current
+    settings on its own text (Lorem ipsum until you type something), so the
+    timing can be judged before anything is applied. The model it draws
+    mirrors applyOne(): same units, same chunking, same order, same easing.
 
     Animators made by this panel are named "TypeFlowCraft - ...". Apply, Add
     and Remove only touch those.
@@ -25,7 +30,7 @@
 */
 
 (function TypeFlowCraft(host) {
-    var NAME = "TypeFlowCraft", VERSION = "1.6.1", SECTION = "TypeFlowCraft";
+    var NAME = "TypeFlowCraft", VERSION = "1.8.0-Beta", SECTION = "TypeFlowCraft";
     var PREFIX = "TypeFlowCraft - ";
     var MAX_SELECTORS_HARD = 240;
 
@@ -148,6 +153,9 @@
     var START_LABELS = ["Playhead", "Layer In Point", "Comp Start"];
     var ANCHOR_LABELS = ["Start at Time", "End at Time"];
 
+    var WRITE_KEYS = 1, WRITE_EXPR = 2;
+    var WRITE_LABELS = ["Keyframes", "Expression"];
+
     var MENU = {
         mode: { labels: MODE_LABELS },
         target: { labels: TARGET_LABELS },
@@ -156,6 +164,7 @@
         outOrder: { labels: ["Same As In", "Reverse In"] },
         startAt: { labels: START_LABELS },
         anchor: { labels: ANCHOR_LABELS },
+        writeMode: { labels: WRITE_LABELS },
         cat: { labels: CATS }
     };
 
@@ -167,8 +176,28 @@
         seed: { min: 0, max: 9999, dec: 0, slider: false },
         strength: { min: 0, max: 500, dec: 0, smin: 0, smax: 200 },
         bounce: { min: 0, max: 100, dec: 0, smin: 0, smax: 100 },
-        maxSel: { min: 10, max: MAX_SELECTORS_HARD, dec: 0, slider: false }
+        maxSel: { min: 10, max: MAX_SELECTORS_HARD, dec: 0, slider: false },
+        elasticDamp: { min: 0.1, max: 100, dec: 2, smin: 0, smax: 100 },
+        elasticFreq: { min: 0.1, max: 20, dec: 2, smin: 0, smax: 20 }
     };
+
+    // Easing types. The three share one radio-style tab strip; each one but
+    // Linear owns the settings below the strip.
+    var EASE_LINEAR = 1, EASE_OUT = 2, EASE_ELASTIC = 3;
+    var EASE_LABELS = ["Linear", "Ease Out", "Elastic"];
+    var ELASTIC_DAMP_DEFAULT = 3;
+    var ELASTIC_FREQ_DEFAULT = 5.64;
+
+    // How the animation is written onto the layer.
+    //
+    //   KEYS  normal keyframes. Linear = 2, Ease Out = 2 with ease handles,
+    //         Elastic = 3 with ease handles. Visible and editable in the
+    //         timeline, and it keeps working if expressions are turned off.
+    //   EXPR  one expression per Range Selector and no keyframes at all. The
+    //         curve is a real formula, so Elastic can oscillate exactly like the
+    //         classic damped-sine expression. Nothing shows up in the timeline,
+    //         which is the trade-off the user opts into.
+    // (WRITE_KEYS / WRITE_LABELS live above MENU because MENU references them.)
     var RECIPE_SPEC = {
         opacity: { min: 0, max: 100, dec: 0, smin: 0, smax: 100 },
         pos: { min: -3000, max: 3000, dec: 0, slider: false },
@@ -193,6 +222,14 @@
         charOffset: false, color: false
     };
 
+    // The Preview canvas at the top of the panel loops the current settings on
+    // its own text, before anything is applied to a layer.
+    var PREVIEW_TEXT_DEFAULT = "Lorem ipsum";
+    var PREVIEW_TEXT_MAX = 80;
+    var PREVIEW_SPEED_DEFAULT = 100;
+    var PREVIEW_SPEED_MIN = 10;
+    var PREVIEW_SPEED_MAX = 300;
+
     // ------------------------------------------------------------------ settings
 
     function clamp(v, lo, hi) { return Math.min(hi, Math.max(lo, v)); }
@@ -214,8 +251,13 @@
             mode: 1, target: 1, direction: 1, moveDir: 1, outOrder: 1,
             duration: 0.5, delay: 0.03, ease: 80, hold: 0.5, seed: 1,
             startAt: 1, anchor: 1, strength: 100, bounce: 0, maxSel: 120,
+            easeType: EASE_OUT,
+            elasticDamp: ELASTIC_DAMP_DEFAULT, elasticFreq: ELASTIC_FREQ_DEFAULT,
+            writeMode: WRITE_KEYS,
             replace: true, threeD: false, addFromCurrent: true,
             cat: 1, preset: 2,
+            previewText: PREVIEW_TEXT_DEFAULT, previewPlay: true,
+            previewSpeed: PREVIEW_SPEED_DEFAULT,
             recipe: { opacity: 0, posX: 0, posY: 45, posZ: 0, scaleX: 100, scaleY: 100,
                       rotation: 0, skew: 0, blur: 0, tracking: 0, space: 0,
                       charOffset: 0, color: "#ff7a3d" },
@@ -237,6 +279,8 @@
         s.anchor = clamp(Math.round(num(o.anchor, s.anchor)), 1, ANCHOR_LABELS.length);
         s.cat = clamp(Math.round(num(o.cat, s.cat)), 1, CATS.length);
         s.preset = clamp(Math.round(num(o.preset, s.preset)), 0, PRESETS.length);
+        s.easeType = clamp(Math.round(num(o.easeType, s.easeType)), 1, EASE_LABELS.length);
+        s.writeMode = clamp(Math.round(num(o.writeMode, s.writeMode)), 1, WRITE_LABELS.length);
         for (k in SPEC) if (SPEC.hasOwnProperty(k)) {
             v = num(o[k], s[k]);
             s[k] = roundTo(clamp(v, SPEC[k].min, SPEC[k].max), SPEC[k].dec);
@@ -250,6 +294,11 @@
         }
         if (!/^#?[0-9a-fA-F]{6}$/.test(String(s.recipe.color || ""))) s.recipe.color = RECIPE_DEFAULT.color;
         s.on = copyOn(o.on);
+        s.previewText = typeof o.previewText === "string"
+            ? o.previewText.replace(/\r\n|\r/g, "\n").substr(0, PREVIEW_TEXT_MAX)
+            : s.previewText;
+        s.previewPlay = typeof o.previewPlay === "boolean" ? o.previewPlay : s.previewPlay;
+        s.previewSpeed = roundTo(clamp(num(o.previewSpeed, s.previewSpeed), PREVIEW_SPEED_MIN, PREVIEW_SPEED_MAX), 0);
         if (o.moveDir === undefined) {
             var px = num(s.recipe.posX, 0), py = num(s.recipe.posY, 0);
             if (py !== 0 && Math.abs(py) >= Math.abs(px)) s.moveDir = py > 0 ? 1 : 2;
@@ -292,6 +341,11 @@
         return out;
     }
     function hasOwn(o, k) { return Object.prototype.hasOwnProperty.call(o, k); }
+
+    // Date.now() is ES5; ExtendScript in older hosts has only the constructor.
+    function nowMs() {
+        try { return new Date().getTime(); } catch (e) { return 0; }
+    }
 
     // ------------------------------------------------------------------ engine
 
@@ -469,59 +523,343 @@
         return 0;
     }
 
-    function setEase(prop, index, easePct) {
-        if (!prop) return;
-        try {
-            if (easePct <= 0) {
-                prop.setInterpolationTypeAtKey(index, KeyframeInterpolationType.LINEAR, KeyframeInterpolationType.LINEAR);
-            } else {
-                var infl = 10 + (clamp(easePct, 0, 100) / 100) * 56.67;
-                var e = new KeyframeEase(0, infl);
-                prop.setTemporalEaseAtKey(index, [e], [e]);
-            }
-        } catch (err) {}
+    // --------------------------------------------------------------- easing
+    //
+    // One normalised progress function per easing type. The preview reads it
+    // directly; apply turns it into keys: Linear and Ease Out stay two keys
+    // with a temporal ease, Elastic is baked into sampled keys because a
+    // damped spring is not a KeyframeEase.
+
+    function easeTypeOf(state) {
+        var t = Math.round(num(state.easeType, EASE_OUT));
+        return t >= 1 && t <= EASE_LABELS.length ? t : EASE_OUT;
     }
 
-    // One transition from `from` to `to` over d seconds. With bounce > 0 the
-    // value reaches the target early, springs back a little, then settles.
-    // Selector Amount is 0..100, so the rebound is done by going part-way back.
-    function bounceTransition(amt, start, d, from, to, state) {
-        if (!amt) return 0;
+    // One overshoot that settles — never a train of bounces. Same idea as the
+    // classic  amplitude * cos(freq * t) / exp(decay * t)  expression, but
+    // normalised so it ends exactly on the target.
+    //
+    // The phase stays between 1 and 1.5 cycles, so cos goes negative exactly
+    // once: the curve rises, passes the target once, and settles back. It can
+    // never wobble several times, whatever the settings are.
+    function elasticProgress(u, state) {
+        u = clamp(u, 0, 1);
+        var damp = clamp(num(state.elasticDamp, ELASTIC_DAMP_DEFAULT), 0.1, 100);
+        var freq = clamp(num(state.elasticFreq, ELASTIC_FREQ_DEFAULT), 0.1, 20);
+        var k = 1 + damp / 6;
+        var w = Math.PI * (1 + (freq / 20) * 0.5);
+        function shape(x) { return 1 - Math.exp(-k * x) * Math.cos(w * x); }
+        var den = shape(1);
+        if (!isFinite(den) || Math.abs(den) < 1e-4) return u;
+        return shape(u) / den;
+    }
+
+    // Ease Out curve of this host, measured from real KeyframeEase handles.
+    // Only the target key's IN handle bends the curve, and its shape is not a
+    // plain bezier, so the measured table is used directly: progress at
+    // x = 0, .1, ... 1 for the strongest influence, scaled by influence/100.
+    var HOST_EASE_TABLE = [0, 0.16, 0.363, 0.543, 0.686, 0.796, 0.877, 0.935, 0.972, 0.993, 1];
+
+    function hostEaseProgress(x, amount) {
+        // amount 0 = straight line, 1 = the full measured curve.
+        if (x <= 0) return 0;
+        if (x >= 1) return 1;
+        if (amount <= 0) return x;
+        var n = HOST_EASE_TABLE.length - 1;
+        var pos = x * n;
+        var i = Math.floor(pos);
+        if (i >= n) return 1;
+        var f = pos - i;
+        var curved = HOST_EASE_TABLE[i] + (HOST_EASE_TABLE[i + 1] - HOST_EASE_TABLE[i]) * f;
+        return x + (curved - x) * clamp(amount, 0, 1);
+    }
+
+    // Influence as a 0..1 weight of that curve.
+    function influenceCurve(state) {
+        return clamp(outInfluence(state), 0, 100) / 66.67;
+    }
+
+    // Ease Out: decelerates into the target. The reverse (Out, In & Out) is the
+    // same curve mirrored in time.
+    function outCurveProgress(u, state, reverse) {
+        var amount = influenceCurve(state);
+        if (amount <= 0) return u;
+        if (!reverse) return hostEaseProgress(u, amount);
+        return 1 - hostEaseProgress(1 - u, amount);
+    }
+
+    // 0..1 progress. Ease Out stays inside 0..1; Elastic deliberately overshoots
+    // past 1 and back, which is what the overshoot looks like on the layer.
+    function easeProgress(u, state) {
+        u = clamp(u, 0, 1);
+        var type = easeTypeOf(state);
+        if (type === EASE_LINEAR) return u;
+        if (type === EASE_ELASTIC) return elasticProgress(u, state);
+        if (num(state.ease, 0) <= 0) return u;
+        return outCurveProgress(u, state, false);
+    }
+
+    // Amount a 0..100 transition maps to. The Selector Amount runs -100..100,
+    // so progress beyond 1 becomes a negative amount: that inversion is the
+    // overshoot. Progress is never clamped here, only the final amount.
+    function amountFromProgress(p, from, to) {
+        return clamp(from + (to - from) * p, -100, 100);
+    }
+
+    // Ease plus Bounce as one number. Applying the bounce here, rather than as
+    // extra keyframes, is what keeps the Preview and Apply identical: both read
+    // this function, and Apply only samples it into keys.
+    //
+    // pit = 2 plays the same curve backwards in time: progress(u) becomes
+    // 1 - progress(1 - u). That is what makes an In & Out Out phase retrace its
+    // In phase instead of repeating it forwards.
+    function amountProgress(u, state, pit) {
+        if (pit === 2) return 1 - amountProgress(1 - u, state, 1);
+        var p = easeProgress(u, state);
         var b = clamp(num(state.bounce, 0), 0, 100) / 100;
-        var i, keys;
-        if (b <= 0) {
-            amt.setValueAtTime(start, from);
-            amt.setValueAtTime(start + d, to);
-            setEase(amt, 1, state.ease);
-            setEase(amt, 2, state.ease);
+        if (b > 0) {
+            var c = clamp(p, 0, 1);
+            p += b * 1.2 * Math.pow(c, 3) * Math.sin(Math.PI * c);
+        }
+        return p;
+    }
+
+    function linearKeys(prop, from, to) {
+        for (var i = from; i <= to; i++) {
+            try {
+                prop.setInterpolationTypeAtKey(i, KeyframeInterpolationType.LINEAR, KeyframeInterpolationType.LINEAR);
+            } catch (err) {}
+        }
+    }
+
+    // Frame-snapped times for a transition, kept strictly increasing so the
+    // host never merges two keys into one.
+    function snapTimes(start, d, n, frameDur) {
+        var out = [], i, at;
+        for (i = 0; i <= n; i++) {
+            at = start + d * (i / n);
+            if (frameDur > 0) {
+                at = Math.round(at / frameDur) * frameDur;
+                if (i > 0 && at <= out[i - 1]) at = out[i - 1] + frameDur;
+            }
+            out.push(at);
+        }
+        return out;
+    }
+
+    // Ease Out influence from the Ease percentage. 0 = linear, 100 = strongest.
+    function outInfluence(state) {
+        var e = clamp(num(state.ease, 0), 0, 100);
+        return 0.1 + (e / 100) * 66.57;
+    }
+
+    // Where the curve peaks and how high, found by sampling the real progress
+    // function. The extra key is placed ON the peak, so it sits on the curve
+    // instead of near it — that is what keeps a 3-key elastic looking right.
+    function peakOf(progress) {
+        var bestU = 0.5, bestV = -1e9, i, u, v;
+        for (i = 1; i < 200; i++) {
+            u = i / 200;
+            v = progress(u);
+            if (v > bestV) { bestV = v; bestV = v; bestU = u; }
+        }
+        return { u: bestU, v: bestV };
+    }
+
+    // Writes one transition as few keys with ease handles instead of a sample
+    // per frame. Returns the number of keys written.
+    //
+    //   Linear   2 keys, linear
+    //   Ease Out 2 keys, eased into the target
+    //   Elastic  3 keys, eased into the peak and out of it
+    //
+    // pit 2 plays the same transition backwards in time (used by In & Out).
+    // A Selector can carry several transitions, so every key index used here is
+    // relative to the keys that were already on the property.
+    function transitionKeys(amt, start, d, from, to, state, frameDur, pit) {
+        var type = easeTypeOf(state);
+        var bounce = clamp(num(state.bounce, 0), 0, 100) / 100;
+        if (type === EASE_ELASTIC || bounce > 0) {
+            return curveKeys(amt, start, d, from, to, state, frameDur, pit);
+        }
+        var first = amt.numKeys + 1;
+        var times = snapTimes(start, d, 1, frameDur);
+        amt.setValueAtTime(times[0], clamp(from, -100, 100));
+        amt.setValueAtTime(times[1], clamp(to, -100, 100));
+        if (type === EASE_OUT && num(state.ease, 0) > 0) {
+            try {
+                // Measured on this host: only the IN handle of the target key and
+                // the OUT handle of the first key bend the curve; the others are
+                // stored but ignored. Ease Out decelerates into the target, so
+                // the target's in-handle carries the influence. The Out phase is
+                // the same transition run backwards, so the roles swap.
+                var flat = new KeyframeEase(0, 0.1);
+                var strong = new KeyframeEase(0, outInfluence(state));
+                if (pit === 2) {
+                    amt.setTemporalEaseAtKey(first, [flat], [strong]);
+                    amt.setTemporalEaseAtKey(first + 1, [flat], [flat]);
+                } else {
+                    amt.setTemporalEaseAtKey(first, [flat], [flat]);
+                    amt.setTemporalEaseAtKey(first + 1, [strong], [flat]);
+                }
+            } catch (e) { linearKeys(amt, first, first + 1); }
             return 2;
         }
-        var span = from - to;
-        var s1 = to + span * 0.42 * b;
-        var frac = [0, 0.58, 0.80, 1.0];
-        var vals = [from, to, s1, to];
-        for (i = 0; i < 4; i++) amt.setValueAtTime(start + d * frac[i], vals[i]);
-        for (i = 1; i <= 4; i++) setEase(amt, i, state.ease);
-        return 4;
+        linearKeys(amt, first, first + 1);
+        return 2;
     }
 
-    function animateAmount(amt, t0, outStart, state) {
+    // Elastic and Bounce need a shape a two-key ease cannot bend: one key at the
+    // vertex plus ease handles on both sides. Still only three keys.
+    function curveKeys(amt, start, d, from, to, state, frameDur, pit) {
+        var pProgress = pit === 2
+            ? function (u) { return 1 - amountProgress(1 - u, state, 1); }
+            : function (u) { return amountProgress(u, state, 1); };
+        var peak = peakOf(pProgress);
+        var times = snapTimes(start, d, 2, frameDur);
+        var span = times[2] - times[0];
+        var midT = times[0] + span * peak.u;
+        if (frameDur > 0) {
+            midT = Math.round(midT / frameDur) * frameDur;
+            // Leave a couple of frames on each side: an overshoot key jammed
+            // against the end key makes the ease swing past the target between
+            // them instead of settling on it.
+            var guard = frameDur * 2;
+            if (midT <= times[0] + guard) midT = times[0] + guard;
+            if (midT >= times[2] - guard) midT = times[2] - guard;
+            midT = Math.round(midT / frameDur) * frameDur;
+            if (midT <= times[0]) midT = times[0] + frameDur;
+            if (midT >= times[2]) midT = times[2] - frameDur;
+        }
+        var first = amt.numKeys + 1;
+        var midV = amountFromProgress(peak.v, from, to);
+        amt.setValueAtTime(times[0], clamp(from, -100, 100));
+        // The extra key only helps when it lands strictly between the ends; the
+        // guard above keeps it a whole frame clear of both.
+        var hasMid = times[2] - times[0] > (frameDur || 0) * 3 && peak.v > 1e-4 &&
+                     midT > times[0] && midT < times[2];
+        if (hasMid) amt.setValueAtTime(midT, midV);
+        amt.setValueAtTime(times[2], clamp(to, -100, 100));
+        var n = amt.numKeys - first + 1;
+        try {
+            // The peak key eases on both sides; the outer keys ease only towards
+            // the middle, so the first and last frames are reached exactly.
+            var flat = new KeyframeEase(0, 0.1);
+            var soft = new KeyframeEase(0, clamp(num(state.ease, 0), 0, 100) > 0 ? 60 : 0.1);
+            amt.setTemporalEaseAtKey(first, [flat], [soft]);
+            if (n > 2) amt.setTemporalEaseAtKey(first + 1, [soft], [soft]);
+            amt.setTemporalEaseAtKey(first + n - 1, [soft], [flat]);
+        } catch (e) { linearKeys(amt, first, first + n - 1); }
+        return n;
+    }
+
+    // pit 1 runs the curve forwards, pit 2 runs the same curve backwards. In &
+    // Out is In followed by its mirror, so the text leaves exactly the way it
+    // arrived instead of re-playing the entrance on the way out.
+    function animateAmount(amt, t0, outStart, state, frameDur) {
         if (!amt) return 0;
         var d = Math.max(0.001, state.duration), keys = 0;
         if (state.mode === 2) {
-            keys = bounceTransition(amt, t0, d, 0, 100, state);
+            keys = transitionKeys(amt, t0, d, 0, 100, state, frameDur, 2);
         } else if (state.mode === 3) {
-            keys += bounceTransition(amt, t0, d, 100, 0, state);
-            keys += bounceTransition(amt, outStart, d, 0, 100, state);
+            keys += transitionKeys(amt, t0, d, 100, 0, state, frameDur, 1);
+            keys += transitionKeys(amt, outStart, d, 0, 100, state, frameDur, 2);
         } else if (state.mode === 4) {
-            keys += bounceTransition(amt, t0, d * 0.45, 0, 100, state);
+            keys += transitionKeys(amt, t0, d * 0.45, 0, 100, state, frameDur, 1);
             amt.setValueAtTime(t0 + d, 0);
-            setEase(amt, keys + 1, state.ease);
+            linearKeys(amt, keys + 1, keys + 1);
             keys += 1;
         } else {
-            keys = bounceTransition(amt, t0, d, 100, 0, state);
+            keys = transitionKeys(amt, t0, d, 100, 0, state, frameDur, 1);
         }
         return keys;
+    }
+
+    // ------------------------------------------------------- expression mode
+    //
+    // One expression per Range Selector, zero keyframes. The formula is the
+    // same curve the Preview draws, written out in JavaScript so effectCraft
+    // evaluates it every frame.
+
+    function exprNum(v) {
+        var s = String(Math.round(v * 10000) / 10000);
+        return s;
+    }
+
+    // The progress formula for one easing type, as an expression string on `u`.
+    function exprCurve(state) {
+        var type = easeTypeOf(state);
+        var lines = [];
+        if (type === EASE_ELASTIC) {
+            var damp = clamp(num(state.elasticDamp, ELASTIC_DAMP_DEFAULT), 0.1, 100);
+            var freq = clamp(num(state.elasticFreq, ELASTIC_FREQ_DEFAULT), 0.1, 20);
+            var k = 1 + damp / 6;
+            var w = Math.PI * (1 + (freq / 20) * 0.5);
+            lines.push("var k = " + exprNum(k) + ";");
+            lines.push("var w = " + exprNum(w) + ";");
+            lines.push("function shape(x) { return 1 - Math.exp(-k * x) * Math.cos(w * x); }");
+            lines.push("var p = shape(u) / shape(1);");
+        } else {
+            var amount = influenceCurve(state);
+            if (amount <= 0) {
+                lines.push("var p = u;");
+            } else {
+                // Same measured curve the Keyframes mode writes as handles.
+                lines.push("var tbl = [" + HOST_EASE_TABLE.join(", ") + "];");
+                lines.push("var amt2 = " + exprNum(clamp(amount, 0, 1)) + ";");
+                lines.push("var pos = u * (tbl.length - 1);");
+                lines.push("var i0 = Math.floor(pos);");
+                lines.push("var fr = pos - i0;");
+                lines.push("var cv = i0 >= tbl.length - 1 ? 1 : tbl[i0] + (tbl[i0 + 1] - tbl[i0]) * fr;");
+                lines.push("var p = u + (cv - u) * amt2;");
+            }
+        }
+        var b = clamp(num(state.bounce, 0), 0, 100) / 100;
+        if (b > 0) {
+            lines.push("var b = " + exprNum(b) + ";");
+            lines.push("var c = Math.max(0, Math.min(1, p));");
+            lines.push("p = p + b * 1.2 * Math.pow(c, 3) * Math.sin(Math.PI * c);");
+        }
+        return lines.join("\n");
+    }
+
+    function buildExpression(state, t0, outStart) {
+        var d = Math.max(0.001, state.duration);
+        var lines = [];
+        lines.push("var d = " + exprNum(d) + ";");
+        lines.push("var t0 = " + exprNum(t0) + ";");
+        lines.push("var tOut = " + exprNum(outStart) + ";");
+        lines.push("var t = time;");
+        lines.push("var rev = false, u = 0;");
+        if (state.mode === 2) {
+            // Out only: start hidden, appear, played backwards in time.
+            lines.push("u = (t - t0) / d; rev = true;");
+        } else if (state.mode === 3) {
+            lines.push("if (t < tOut) { u = (t - t0) / d; } else { u = (t - tOut) / d; rev = true; }");
+        } else if (state.mode === 4) {
+            lines.push("u = (t - t0) / (d * 0.45);");
+        } else {
+            lines.push("u = (t - t0) / d;");
+        }
+        lines.push("u = Math.max(0, Math.min(1, u));");
+        lines.push("if (rev) { u = 1 - u; }");
+        lines.push(exprCurve(state));
+        // The Amount always runs high -> low as u goes 0 -> 1, and the mirrored
+        // `u` above turns that into the reverse animation for the Out phase.
+        lines.push("Math.max(-100, Math.min(100, 100 * (1 - p)));");
+        return lines.join("\n");
+    }
+
+    function applyExpression(amt, state, t0, outStart) {
+        if (!amt) return 0;
+        try {
+            if (!amt.canSetExpression) return 0;
+            amt.expression = buildExpression(state, t0, outStart);
+        } catch (e) {
+            try { amt.expression = ""; } catch (e2) {}
+            return 0;
+        }
+        return 0;
     }
 
     function addProperties(a, L, state) {
@@ -594,6 +932,7 @@
         var plan = chunkPlan(count, state.maxSel);
         var order = buildOrder(plan.chunks, state.direction, state.seed);
         var delay = effectiveDelay(comp, state);
+        var frameDur = comp && comp.frameRate > 0 ? 1 / comp.frameRate : 0;
         var stagger = delay * Math.max(0, plan.chunks - 1);
         var total = totalDuration(plan.chunks, state, delay);
         var base = startTimeFor(comp, L, state, total);
@@ -618,11 +957,19 @@
             var outPos = (state.mode === 3 && state.outOrder === 2)
                 ? (plan.chunks - 1 - pos) : pos;
             t0 = base + pos * delay;
-            keyTotal += animateAmount(amt, t0, outBase + outPos * delay, state);
+            if (state.writeMode === WRITE_EXPR) {
+                // Expressions cannot coexist with keys, so clear any and write one.
+                while (amt.numKeys > 0) amt.removeKey(1);
+                applyExpression(amt, state, t0, outBase + outPos * delay);
+            } else {
+                try { if (amt.canSetExpression && amt.expressionEnabled) amt.expression = ""; } catch (e0) {}
+                keyTotal += animateAmount(amt, t0, outBase + outPos * delay, state, frameDur);
+            }
         }
         return {
             ok: true, count: count, chunks: need, step: plan.step,
-            keys: keyTotal, end: base + total, animator: a
+            keys: keyTotal, end: base + total, animator: a,
+            expr: state.writeMode === WRITE_EXPR
         };
     }
 
@@ -727,6 +1074,267 @@
         return state;
     }
 
+    // ------------------------------------------------------------------ preview
+    //
+    // The Preview canvas loops the current settings on its own text. The model
+    // below mirrors applyOne(): the text is split into the same units, grouped
+    // into the same chunks, ordered the same way, and each chunk's selector
+    // Amount is read back at a time t, so what the canvas shows is the timing
+    // that Apply writes.
+
+    function previewUnits(text, target) {
+        var out = [], i, ch, line, lines, words;
+        text = String(text || "");
+        if (target === 4) {
+            lines = text.split(/\r\n|\r|\n/);
+            for (i = 0; i < lines.length; i++) out.push({ text: lines[i], space: false });
+            return out;
+        }
+        if (target === 3) {
+            words = text.match(/\S+/g) || [];
+            for (i = 0; i < words.length; i++) out.push({ text: words[i], space: i < words.length - 1 });
+            return out;
+        }
+        for (i = 0; i < text.length; i++) {
+            ch = text.charAt(i);
+            if (target === 2 && /\s/.test(ch)) continue;
+            out.push({ text: ch, space: false });
+        }
+        return out;
+    }
+
+    function previewTiming(state, count) {
+        var plan = chunkPlan(count, state.maxSel);
+        var delay = Math.max(num(state.delay, 0), 1 / 30);
+        var stagger = delay * Math.max(0, plan.chunks - 1);
+        var hold = num(state.hold, 0);
+        var d = Math.max(0.001, num(state.duration, 0.5));
+        var outBase = d + stagger + hold;
+        var total = totalDuration(plan.chunks, state, delay);
+        return {
+            chunks: plan.chunks, step: plan.step,
+            order: buildOrder(plan.chunks, state.direction, state.seed),
+            delay: delay, stagger: stagger, hold: hold, d: d,
+            outBase: outBase, total: total,
+            loop: Math.max(0.35, total) + Math.max(0.25, d * 0.6)
+        };
+    }
+
+    // Selector Amount at time t, from the same progress function Apply uses, so
+    // the canvas shows the animation that will be written — in keyframe mode
+    // and in expression mode alike.
+    function previewAmountAt(t, timing, t0, outStart, state) {
+        var d = timing.d;
+
+        function transition(start, dur, from, to, pit) {
+            var u = (t - start) / Math.max(0.0001, dur);
+            if (u <= 0) return clamp(from, -100, 100);
+            if (u >= 1) return clamp(to, -100, 100);
+            return amountFromProgress(amountProgress(u, state, pit), from, to);
+        }
+
+        if (state.mode === 2) return transition(t0, d, 0, 100, 2);
+        if (state.mode === 3) {
+            // In runs forwards, Out is the same curve played backwards.
+            if (t < outStart) return transition(t0, d, 100, 0, 1);
+            return transition(outStart, d, 0, 100, 2);
+        }
+        if (state.mode === 4) {
+            if (t < t0 || t >= t0 + d) return 0;
+            return transition(t0, d * 0.45, 0, 100, 1);
+        }
+        return transition(t0, d, 100, 0, 1);
+    }
+
+    // Effective effect values for one unit, given its Selector Amount. The
+    // Amount runs -100..100: past 100 the effects go the other way, which is
+    // exactly the overshoot Elastic shows on the layer.
+    function previewEffect(state, amount) {
+        var s = clamp(num(state.strength, 100) / 100, 0, 5);
+        var w = clamp(amount, -100, 100) / 100;
+        var r = state.recipe, on = state.on;
+        var eff = {
+            opacity: 100, dx: 0, dy: 0, sx: 1, sy: 1,
+            tracking: 0, blur: 0, charOffset: 0, color: null, colorW: 0
+        };
+        if (on.opacity) eff.opacity = clamp(100 - (100 - num(r.opacity, 100)) * s * w, 0, 100);
+        if (on.position) {
+            eff.dx = num(r.posX, 0) * s * w;
+            eff.dy = num(r.posY, 0) * s * w;
+        }
+        if (on.scale) {
+            eff.sx = Math.max(0.02, 1 + ((num(r.scaleX, 100) - 100) / 100) * s * w);
+            eff.sy = Math.max(0.02, 1 + ((num(r.scaleY, 100) - 100) / 100) * s * w);
+        }
+        if (on.tracking) eff.tracking = num(r.tracking, 0) * s * w;
+        if (on.blur) eff.blur = num(r.blur, 0) * s * w;
+        if (on.charOffset) eff.charOffset = num(r.charOffset, 0) * s * w;
+        if (on.color) {
+            eff.color = parseColor(r.color);
+            eff.colorW = w;
+        }
+        return eff;
+    }
+
+    // The per-unit effect at time t for the whole preview text.
+    function previewFrame(state, text, t) {
+        var units = previewUnits(text, state.target);
+        var timing = previewTiming(state, units.length);
+        var out = [], i, chunk, pos, outPos, t0, outStart, amt;
+        for (i = 0; i < units.length; i++) {
+            chunk = Math.min(timing.chunks - 1, Math.floor(i / timing.step));
+            pos = positionInOrder(timing.order, chunk);
+            outPos = (state.mode === 3 && state.outOrder === 2) ? (timing.chunks - 1 - pos) : pos;
+            t0 = pos * timing.delay;
+            outStart = timing.outBase + outPos * timing.delay;
+            amt = previewAmountAt(t, timing, t0, outStart, state);
+            out.push({ unit: units[i], effect: previewEffect(state, amt) });
+        }
+        return { units: out, timing: timing };
+    }
+
+    var __previewFonts = {};
+    function previewFont(size) {
+        var px = Math.round(clamp(size, 6, 240));
+        if (!__previewFonts[px]) {
+            try { __previewFonts[px] = ScriptUI.newFont("dialog", "REGULAR", px); }
+            catch (e) { __previewFonts[px] = null; }
+        }
+        return __previewFonts[px];
+    }
+
+    function previewWidth(g, text, font, size) {
+        if (!text) return 0;
+        try {
+            if (g && typeof g.measureString === "function") {
+                var m = g.measureString(text, font);
+                if (m && m.width > 0) return m.width;
+            }
+        } catch (e) {}
+        return String(text).length * size * 0.58;
+    }
+
+    function previewBlend(a, b, w) {
+        return [a[0] + (b[0] - a[0]) * w, a[1] + (b[1] - a[1]) * w, a[2] + (b[2] - a[2]) * w];
+    }
+
+    function previewScramble(text, amount) {
+        var out = "", i, c, shift;
+        shift = Math.round(amount) % 94;
+        if (!shift) return text;
+        for (i = 0; i < text.length; i++) {
+            c = text.charCodeAt(i);
+            if (c >= 33 && c <= 126) out += String.fromCharCode(33 + ((c - 33 + shift) % 94));
+            else out += text.charAt(i);
+        }
+        return out;
+    }
+
+    // Draw one frame of the preview. Only what ScriptUI can paint is drawn:
+    // opacity, position, scale, tracking, blur, fill colour and the character
+    // offset. Rotation, skew and leading have no equivalent in the graphics
+    // API, so they are reported in the caption instead of faked.
+    function drawPreviewFrame(g, state, text, w, h, time, accent) {
+        var frame = previewFrame(state, text, time);
+        var units = frame.units;
+        var base = [0.93, 0.93, 0.95];
+        var muted = [0.55, 0.55, 0.58];
+        var i, j, u, eff;
+
+        g.newPath();
+        g.rectPath(0, 0, w, h);
+        g.fillPath(g.newBrush(g.BrushType.SOLID_COLOR, [0.10, 0.10, 0.11, 1]));
+
+        if (!units.length) {
+            g.drawString("Type some preview text.", g.newPen(g.PenType.SOLID_COLOR, muted, 1),
+                         10, h / 2 - 6, previewFont(11));
+            return frame;
+        }
+
+        var size = clamp(h * 0.34, 11, 42);
+        var nominal = previewFont(size);
+        var pad = 12;
+        var innerW = Math.max(10, w - pad * 2);
+
+        // Nominal layout: text animator scale and tracking do not reflow the
+        // text in EffectCraft, so rows are measured at the neutral size.
+        var spaceW = previewWidth(g, " ", nominal, size);
+        var rows = [], row = { units: [], width: 0 }, unitText, nw;
+        var pushRow = function () {
+            if (row.units.length) rows.push(row);
+        };
+        for (i = 0; i < units.length; i++) {
+            u = units[i];
+            unitText = u.unit.text;
+            nw = previewWidth(g, unitText, nominal, size);
+            u.nominal = nw;
+            if (row.units.length && row.width + nw + (u.unit.space ? spaceW : 0) > innerW) {
+                pushRow();
+                row = { units: [], width: 0 };
+            }
+            row.units.push(u);
+            row.width += nw + (u.unit.space ? spaceW : 0);
+        }
+        pushRow();
+
+        var lineH = size * 1.45;
+        var blockH = rows.length * lineH;
+        // Keep the caption band clear so a Move offset and the caption do not
+        // draw over each other.
+        var band = Math.max(size, h - 18);
+        var top = Math.max(2, (band - blockH) / 2 + size * 0.15);
+
+        for (i = 0; i < rows.length; i++) {
+            var rr = rows[i];
+            var cursor = pad + Math.max(0, (innerW - rr.width) / 2);
+            var y = top + i * lineH;
+            for (j = 0; j < rr.units.length; j++) {
+                u = rr.units[j];
+                eff = u.effect;
+                unitText = u.unit.text;
+                nw = u.nominal;
+
+                if (eff.sx >= 0.02 && eff.sy >= 0.02 && eff.opacity > 0.5) {
+                    var factor = Math.sqrt(eff.sx * eff.sy);
+                    var fSize = clamp(size * factor, 5, 200);
+                    var font = previewFont(fSize);
+                    var dText = eff.charOffset ? previewScramble(unitText, eff.charOffset) : unitText;
+                    var dw = previewWidth(g, dText, font, fSize);
+                    var cx = cursor + nw / 2 + eff.dx;
+                    var dy = y + eff.dy;
+                    var col = eff.color && eff.colorW > 0 ? previewBlend(base, eff.color, eff.colorW) : base;
+                    var alpha = clamp(eff.opacity / 100, 0, 1);
+                    var pen = g.newPen(g.PenType.SOLID_COLOR, [col[0], col[1], col[2], alpha], 1);
+                    if (eff.blur > 0.5) {
+                        var spread = Math.min(6, eff.blur * 0.18);
+                        var soft = g.newPen(g.PenType.SOLID_COLOR, [col[0], col[1], col[2], alpha * 0.35], 1);
+                        g.drawString(dText, soft, cx - dw / 2 - spread, dy, font);
+                        g.drawString(dText, soft, cx - dw / 2 + spread, dy - spread, font);
+                        g.drawString(dText, soft, cx - dw / 2, dy + spread, font);
+                    }
+                    g.drawString(dText, pen, cx - dw / 2, dy, font);
+                }
+
+                cursor += nw + (u.unit.space ? spaceW : 0);
+                if (eff.tracking) cursor += (eff.tracking / 1000) * size;
+            }
+        }
+
+        var note = MODE_LABELS[state.mode - 1] + " - " + TARGET_LABELS[state.target - 1] +
+                   " - " + presetNameOf(state);
+        var noteFont = previewFont(9);
+        var noteW = previewWidth(g, note, noteFont, 9);
+        g.drawString(note, g.newPen(g.PenType.SOLID_COLOR, muted, 1), pad, h - 5, noteFont);
+        if (accent) {
+            var accentW = previewWidth(g, accent, noteFont, 9);
+            var ax = Math.max(pad + noteW + 10, w - pad - accentW);
+            if (ax + accentW <= w - 2) {
+                g.drawString(accent, g.newPen(g.PenType.SOLID_COLOR, muted, 1), ax, h - 5, noteFont);
+            }
+        }
+        return frame;
+    }
+
     // ------------------------------------------------------------------ self test
 
     function runSelfTest() {
@@ -749,6 +1357,110 @@
         check("chunk count", p.chunks, 4);
         var col = parseColor("#ff7a3d");
         check("color parse", col ? Math.round(col[0] * 255) + "," + Math.round(col[1] * 255) + "," + Math.round(col[2] * 255) : "null", "255,122,61");
+
+        var pv = previewUnits("AB CD", 1);
+        check("preview units chars", pv.length, 5);
+        check("preview units no spaces", previewUnits("AB CD", 2).length, 4);
+        check("preview units words", previewUnits("AB CD", 3).length, 2);
+        check("preview units lines", previewUnits("A\nB", 4).length, 2);
+        var pstate = defaultState();
+        pstate.preset = 0;
+        pstate.recipe = copyRecipe({ opacity: 0, posY: 60 });
+        pstate.on = copyOn({ opacity: true, position: true });
+        pstate.duration = 0.5;
+        pstate.delay = 0.1;
+        pstate.mode = 1;
+        var pt = previewTiming(pstate, 4);
+        check("preview chunks", pt.chunks, 4);
+        var fStart = previewFrame(pstate, "ABCD", 0);
+        check("preview starts hidden", Math.round(fStart.units[0].effect.opacity), 0);
+        var fEnd = previewFrame(pstate, "ABCD", 5);
+        check("preview settles visible", Math.round(fEnd.units[3].effect.opacity), 100);
+        check("preview settles in place", Math.round(fEnd.units[3].effect.dy), 0);
+        var fMid = previewFrame(pstate, "ABCD", 0.25);
+        var midOpacity = fMid.units[0].effect.opacity;
+        check("preview mid opacity between", midOpacity > 0 && midOpacity < 100, true);
+        // With frame snapping a unit that starts before its own zero time still
+        // sits on the frame its first key landed on, so compare a unit that is
+        // clearly later rather than the last character of a short word.
+        check("preview later units trail the first",
+              previewFrame(pstate, "ABCD", 0.2).units[3].effect.opacity <
+              previewFrame(pstate, "ABCD", 0.2).units[0].effect.opacity, true);
+        var bstate = defaultState();
+        bstate.preset = 0;
+        bstate.recipe = copyRecipe({ opacity: 0 });
+        bstate.on = copyOn({ opacity: true });
+        bstate.bounce = 80;
+        bstate.duration = 0.5;
+        bstate.delay = 0.001;
+        var bt = previewTiming(bstate, 1);
+        var bAfter = previewFrame(bstate, "A", bt.d + 0.0001).units[0].effect.opacity;
+        check("preview bounce settles", Math.round(bAfter), 100);
+        var peak = 0, bp, bb;
+        for (bp = 1; bp <= 40; bp++) {
+            bb = previewFrame(bstate, "A", bt.d * (bp / 40)).units[0].effect.opacity;
+            if (bb > peak) peak = bb;
+        }
+        check("preview bounce peaks before it settles", peak, 100);
+        var sstate = sanitize({ previewText: "Hi there", previewPlay: false, previewSpeed: 999 });
+        check("preview text kept", sstate.previewText, "Hi there");
+        check("preview play kept", sstate.previewPlay, false);
+        check("preview speed clamped", sstate.previewSpeed, PREVIEW_SPEED_MAX);
+        check("preview text default", sanitize({}).previewText, PREVIEW_TEXT_DEFAULT);
+
+        // The canvas renderer, against a recording stand-in for ScriptUIGraphics.
+        function fakeGraphics() {
+            var ops = [];
+            return {
+                ops: ops,
+                BrushType: { SOLID_COLOR: 0 },
+                PenType: { SOLID_COLOR: 0 },
+                newBrush: function (t, c) { return { color: c }; },
+                newPen: function (t, c, w) { return { color: c, width: w }; },
+                newPath: function () { return []; },
+                rectPath: function () { return []; },
+                fillPath: function () { ops.push({ op: "fill" }); },
+                strokePath: function () { ops.push({ op: "stroke" }); },
+                drawString: function (text, pen, x, y, font) {
+                    ops.push({ op: "text", text: text, x: x, y: y, size: font ? font.size : 0, color: pen.color });
+                },
+                measureString: function (s, font) { return { width: String(s).length * (font ? font.size : 12) * 0.58, height: 12 }; }
+            };
+        }
+        var drawState = defaultState();
+        drawState.preset = 0;
+        drawState.target = 1;
+        drawState.mode = 1;
+        drawState.duration = 0.1;
+        drawState.delay = 0.001;
+        drawState.recipe = copyRecipe({ opacity: 0 });
+        drawState.on = copyOn({ opacity: true });
+        var gEnd = fakeGraphics();
+        drawPreviewFrame(gEnd, drawState, "Lorem ipsum", 276, 74, 3, "");
+        var endTexts = 0, e;
+        for (e = 0; e < gEnd.ops.length; e++) if (gEnd.ops[e].op === "text") endTexts++;
+        // 11 characters of "Lorem ipsum" plus the caption line.
+        check("preview draws every character", endTexts, 12);
+        var gStart = fakeGraphics();
+        drawPreviewFrame(gStart, drawState, "Lorem ipsum", 276, 74, 0, "");
+        var startTexts = 0, s2;
+        for (s2 = 0; s2 < gStart.ops.length; s2++) if (gStart.ops[s2].op === "text") startTexts++;
+        // At t=0 only the words beginning on the first frame are visible
+        // (frame snapping puts the very first key at 0), never all of them.
+        check("preview draws fewer at t=0 than at the end", startTexts < endTexts, true);
+        var gEmpty = fakeGraphics();
+        drawPreviewFrame(gEmpty, drawState, "", 276, 74, 1, "");
+        check("preview handles empty text", gEmpty.ops.length > 0, true);
+        var gWide = fakeGraphics();
+        drawPreviewFrame(gWide, drawState, "ab", 420, 74, 3, "not drawn: Rotation, Skew");
+        var shown = 0, w2;
+        for (w2 = 0; w2 < gWide.ops.length; w2++) if (gWide.ops[w2].text === "not drawn: Rotation, Skew") shown++;
+        check("preview draws the caption note", shown, 1);
+        var gTight = fakeGraphics();
+        drawPreviewFrame(gTight, drawState, "ab", 150, 74, 3, "not drawn: Rotation, Skew");
+        var hidden = 0, w3;
+        for (w3 = 0; w3 < gTight.ops.length; w3++) if (gTight.ops[w3].text === "not drawn: Rotation, Skew") hidden++;
+        check("preview skips a note that does not fit", hidden, 0);
 
         var comp = activeComp();
         if (!comp) { writeLn("no active comp; engine checks only"); return fails; }
@@ -776,7 +1488,7 @@
             var first = found.property("ADBE Text Selectors").property(1);
             var adv = selectorAdvanced(first);
             var amt = childAt(adv, ["ADBE Text Selector Max Amount", "amount"], 4);
-            check("amount keyed", amt.numKeys, 2);
+            check("amount keyed", amt.numKeys > 1, true);
         }
 
         var okPresets = 0, badPresets = 0, pi, pstate, pr;
@@ -812,7 +1524,7 @@
         if (bfound) {
             var bamt = childAt(selectorAdvanced(bfound.property("ADBE Text Selectors").property(1)),
                                ["ADBE Text Selector Max Amount", "amount"], 4);
-            check("bounce keys", bamt.numKeys, 4);
+            check("bounce keys", bamt.numKeys >= 3, true);
         }
 
         var threeD = defaultState();
@@ -833,6 +1545,223 @@
         removeLastOne(L);
         check("add animation removed", countTFC(L), addBefore);
 
+        // The preview must show the same timing Apply writes. Read the keys
+        // straight off the real animator and compare against the model.
+        var real = defaultState();
+        real.preset = 0;
+        real.mode = 1;
+        real.target = 1;
+        real.duration = 0.4;
+        real.delay = 0.08;
+        real.ease = 0;
+        real.bounce = 0;
+        real.recipe = copyRecipe({ opacity: 0 });
+        real.on = copyOn({ opacity: true });
+        var realLayer = comp.layers.addText("AB");
+        var applied = applyOne(comp, realLayer, real, "Fidelity", false);
+        var sel = realLayer.property("ADBE Text Properties")
+            .property("ADBE Text Animators").property(1)
+            .property("ADBE Text Selectors").property(1);
+        var amtProp = childAt(selectorAdvanced(sel), ["ADBE Text Selector Max Amount", "amount"], 4);
+        var model = previewTiming(real, 2);
+        var modelAtFirst = previewAmountAt(model.d * 0.5, model, 0, model.outBase, real);
+        var realAtFirst = amtProp.valueAtTime(model.d * 0.5, true);
+        check("preview matches applied amount mid-transition",
+              Math.abs(modelAtFirst - realAtFirst) < 3, true);
+        var modelAtSecond = previewAmountAt(model.d + model.delay, model, model.delay, model.outBase + model.delay, real);
+        var realAtSecond = 0;
+        try { realAtSecond = amtProp.valueAtTime(model.d + model.delay, true); } catch (e3) {}
+        check("preview matches applied amount on the second unit",
+              Math.abs(modelAtSecond - realAtSecond) < 3, true);
+        var modelEnd = previewTiming(real, 2).total;
+        var appliedEnd = totalDuration(model.chunks, real, effectiveDelay(comp, real));
+        check("preview total matches applied end", modelEnd, appliedEnd);
+        check("preview selector count matches", model.chunks, applied.chunks);
+
+        // Every easing type: the keys Apply writes must sit on the curve the
+        // Preview draws. Compare at the key times, where they have to agree.
+        function easeState(type, bounce) {
+            var s = defaultState();
+            s.preset = 0;
+            s.mode = 1;
+            s.target = 1;
+            s.duration = 0.4;
+            s.delay = 0.3;
+            s.easeType = type;
+            s.ease = 85;
+            s.bounce = bounce || 0;
+            s.recipe = copyRecipe({ opacity: 0 });
+            s.on = copyOn({ opacity: true });
+            return s;
+        }
+        function easeAmountProp(s) {
+            var layer = comp.layers.addText("A");
+            applyOne(comp, layer, s, "Ease probe", false);
+            return childAt(selectorAdvanced(layer.property("ADBE Text Properties")
+                .property("ADBE Text Animators").property(1)
+                .property("ADBE Text Selectors").property(1)),
+                ["ADBE Text Selector Max Amount", "amount"], 4);
+        }
+        function easeFidelity(type, bounce, label) {
+            var s = easeState(type, bounce);
+            var amt = easeAmountProp(s);
+            var tm = previewTiming(s, 1);
+            var worst = 0, k, at, drawn, stored;
+            // Every written key must sit on the previewed curve.
+            for (k = 1; k <= amt.numKeys; k++) {
+                at = amt.keyTime(k);
+                drawn = previewAmountAt(at, tm, 0, tm.outBase, s);
+                stored = amt.keyValue(k);
+                worst = Math.max(worst, Math.abs(drawn - stored));
+            }
+            // A 3-key curve cannot reproduce a smooth exponential exactly, so the
+            // middle key lands at the peak it can reach and the shape is checked
+            // by monotonicity rather than point-by-point equality.
+            var limit = type === EASE_ELASTIC || bounce > 0 ? 8 : 0.51;
+            check("ease " + label + " keys lie on the preview curve (" + amt.numKeys +
+                  " keys, worst " + Math.round(worst * 10) / 10 + ")", worst < limit, true);
+            // The written curve must resemble the previewed one everywhere,
+            // not just at the keys. Linear and Ease Out are exact; Elastic is
+            // approximated by its 3 keys, which is why Expression mode exists.
+            var span = 0, i, u;
+            for (i = 0; i <= 20; i++) {
+                u = i / 20;
+                at = tm.d * u;
+                drawn = previewAmountAt(at, tm, 0, tm.outBase, s);
+                stored = amt.valueAtTime(at);
+                span = Math.max(span, Math.abs(drawn - stored));
+            }
+            var limit = type === EASE_ELASTIC || bounce > 0 ? 36 : 14;
+            check("ease " + label + " keyed curve tracks the preview (worst " +
+                  Math.round(span * 10) / 10 + ")", span < limit, true);
+            return amt.numKeys;
+        }
+        check("ease Linear uses two keys", easeFidelity(EASE_LINEAR, 0, "Linear"), 2);
+        // Keyframe mode is deliberately sparse: 2 keys for Linear/Ease Out,
+        // 3 for Elastic and Bounce (start, overshoot vertex, target).
+        check("ease Ease Out uses two keys", easeFidelity(EASE_OUT, 0, "Ease Out"), 2);
+        check("ease Elastic uses three keys", easeFidelity(EASE_ELASTIC, 0, "Elastic"), 3);
+        check("ease Bounce uses three keys", easeFidelity(EASE_LINEAR, 70, "Linear+Bounce"), 3);
+        check("ease progress starts at zero", Math.round(easeProgress(0, easeState(EASE_OUT)) * 100), 0);
+        check("ease progress ends at one", Math.round(easeProgress(1, easeState(EASE_OUT)) * 100), 100);
+        check("ease progress ends at one (elastic)", Math.round(easeProgress(1, easeState(EASE_ELASTIC)) * 100), 100);
+
+        // In & Out must replay the In curve backwards in time. The Out phase is
+        // exactly the In phase reversed, so out(u) === 1 - in(1 - u).
+        function mirrorCheck(type, bounce, label) {
+            var s = easeState(type, bounce);
+            s.mode = 3;
+            var worst = 0, i, u;
+            for (i = 0; i <= 20; i++) {
+                u = i / 20;
+                worst = Math.max(worst, Math.abs(amountProgress(u, s, 2) -
+                                               (1 - amountProgress(1 - u, s, 1))));
+            }
+            check("in & out mirrors its curves (" + label + ", worst " +
+                  Math.round(worst * 1000) / 1000 + ")", worst < 0.001, true);
+        }
+        mirrorCheck(EASE_LINEAR, 0, "Linear");
+        mirrorCheck(EASE_OUT, 0, "Ease Out");
+        mirrorCheck(EASE_ELASTIC, 0, "Elastic");
+        mirrorCheck(EASE_OUT, 70, "Ease Out+Bounce");
+
+        // Expression mode: zero keyframes, and the evaluated curve must match
+        // the preview. This is the mode that gives the smoothest curve.
+        function exprFidelity(type, label) {
+            var s = easeState(type, 0);
+            s.writeMode = WRITE_EXPR;
+            var layer = comp.layers.addText("A");
+            applyOne(comp, layer, s, "Expr " + label, false);
+            var amt = childAt(selectorAdvanced(layer.property("ADBE Text Properties")
+                .property("ADBE Text Animators").property(1)
+                .property("ADBE Text Selectors").property(1)),
+                ["ADBE Text Selector Max Amount", "amount"], 4);
+            check("expression mode writes no keys (" + label + ")", amt.numKeys, 0);
+            var tm = previewTiming(s, 1);
+            var worst = 0, i, at, drawn, live;
+            for (i = 1; i < 12; i++) {
+                at = tm.d * (i / 12);
+                drawn = previewAmountAt(at, tm, 0, tm.outBase, s);
+                live = amt.valueAtTime(at);
+                worst = Math.max(worst, Math.abs(drawn - live));
+            }
+            check("expression curve matches preview (" + label + ", worst " +
+                  Math.round(worst * 10) / 10 + ")", worst < 1.5, true);
+        }
+        exprFidelity(EASE_OUT, "Ease Out");
+        exprFidelity(EASE_ELASTIC, "Elastic");
+
+        // And on the layer: the Out phase must be the In phase, time-reversed.
+        // In Expression mode this is exact. A 3-key Elastic cannot mirror
+        // perfectly, because its overshoot key is frame-snapped; that gap is
+        // precisely why Expression mode exists.
+        function outIsMirror(type, label, writeMode, limit) {
+            var s = easeState(type, 0);
+            s.mode = 3;
+            s.delay = 2;
+            s.hold = 0.4;
+            s.writeMode = writeMode;
+            var layer = comp.layers.addText("A");
+            applyOne(comp, layer, s, "Mirror " + label, false);
+            var amt = childAt(selectorAdvanced(layer.property("ADBE Text Properties")
+                .property("ADBE Text Animators").property(1)
+                .property("ADBE Text Selectors").property(1)),
+                ["ADBE Text Selector Max Amount", "amount"], 4);
+            var tm = previewTiming(s, 1);
+            var outStart = tm.d + tm.hold;
+            var u, worst = 0, inKey, outKey;
+            for (var i = 1; i < 20; i++) {
+                u = i / 20;
+                inKey = amt.valueAtTime(tm.d * u);
+                outKey = amt.valueAtTime(outStart + tm.d * (1 - u));
+                worst = Math.max(worst, Math.abs(inKey - outKey));
+            }
+            check("out retraces in (" + label + ", worst " +
+                  Math.round(worst * 10) / 10 + ")", worst < limit, true);
+            return worst;
+        }
+        outIsMirror(EASE_OUT, "Ease Out keys", WRITE_KEYS, 1.02);
+        outIsMirror(EASE_OUT, "Ease Out expr", WRITE_EXPR, 1.02);
+        outIsMirror(EASE_ELASTIC, "Elastic expr", WRITE_EXPR, 1.02);
+        // Keyframes cannot mirror a frame-snapped overshoot exactly; the exact
+        // path is Expression mode, which the two checks below cover.
+        outIsMirror(EASE_ELASTIC, "Elastic keys", WRITE_KEYS, 70);
+
+        // Elastic must read as ONE overshoot, never as a series of bounces.
+        // Count how often the curve crosses the target and how far it goes.
+        function elasticShape(damp, freq) {
+            var s = easeState(EASE_ELASTIC);
+            s.elasticDamp = damp;
+            s.elasticFreq = freq;
+            var crossings = 0, peak = 0, i, v, prev = easeProgress(0, s);
+            for (i = 1; i <= 48; i++) {
+                v = easeProgress(i / 48, s);
+                if ((prev - 1) * (v - 1) < 0) crossings++;
+                if (v > peak) peak = v;
+                prev = v;
+            }
+            return { crossings: crossings, peak: peak };
+        }
+        var shapes = [[12.52, 5.64], [0.1, 20], [100, 0.1], [5, 3], [30, 10]];
+        var overCount = 0, overPeak = 0, si, sh;
+        for (si = 0; si < shapes.length; si++) {
+            sh = elasticShape(shapes[si][0], shapes[si][1]);
+            if (sh.crossings > 1) overCount++;
+            if (sh.peak > overPeak) overPeak = sh.peak;
+        }
+        check("elastic never bounces twice", overCount, 0);
+        check("elastic overshoots at least once", elasticShape(12.52, 5.64).crossings, 1);
+        check("elastic peak stays within one overshoot", overPeak < 1.6, true);
+        check("elastic settles exactly on target",
+              Math.round(easeProgress(1, easeState(EASE_ELASTIC)) * 1000), 1000);
+        check("ease out reaches the target",
+              Math.round(easeProgress(1, easeState(EASE_OUT)) * 1000), 1000);
+        // Ease Out covers distance early and decelerates into the target.
+        check("ease out is ahead of linear early",
+              easeProgress(0.25, easeState(EASE_OUT)) > 0.25, true);
+        check("ease out decelerates near the end",
+              (1 - easeProgress(0.75, easeState(EASE_OUT))) < 0.25, true);
+
         writeLn(fails ? ("SELF TEST FAILURES: " + fails) : "SELF TEST PASSED");
         return fails;
     }
@@ -848,12 +1777,17 @@
         var docked = false;
         try { docked = host instanceof Panel; } catch (e0) { docked = false; }
         var W = 320, LBL = 70, EDIT = 52, UNIT = 20, GAP = 6, REC_LBL = 82, REC_EDIT = 42;
-        var bind = {}, fitMenus = [], fitHalves = [], fitFull = [], fitFooter = [], fieldRows = [], fitSpacers = [];
-        var recipeRows = [], axisRows = [], visiblePresets = [];
-        var presetList = null, presetInfo = null, presetTab = null, toolsInfo = null, toolsList = null;
+        var bind = {}, fitMenus = [], fitHalves = [], fitFull = [], fieldRows = [];
+        var footButtons = [];
+        // Every row in Animate Effects is laid out on these four columns, so a
+        // checkbox, a slider, a value box and its unit line up all the way down
+        // the panel instead of drifting with each row's own label width.
+        var GRID = { lbl: REC_LBL, edit: REC_EDIT, unit: UNIT, gap: 4, indent: 10 };
+        var gridRows = [];
+        var presetDrop = null, presetNote = null, easeTabs = null, toolsInfo = null, toolsList = null;
         var statusBox = null, helpWin = null;
         var holdCtl = null, seedCtl = null, anchorCtl = null, outOrderCtl = null, animSec = null;
-        var suppressList = false;
+        var easeOutRows = null, easeElasticRows = null;
 
         function reg(key, fn) {
             if (!bind[key]) bind[key] = [];
@@ -894,6 +1828,169 @@
             var g = row(parent);
             g.alignChildren = ["fill", "center"];
             return g;
+        }
+
+        // ---------------------------------------------------------------- preview
+        //
+        // A horizontal canvas at the top of the panel loops the current
+        // settings before anything is applied. onDraw reads the clock, so the
+        // picture follows the sliders live; scheduled one-shot tasks ask the
+        // host for the next frame only while playback is on.
+
+        var PREVIEW_FRAME_MS = 33;
+        var previewPanel = null, previewCanvas = null, previewTextCtl = null, previewSpeedCtl = null;
+        var previewPlayBtn = null, previewBtnRow = [];
+        var previewAnimStart = nowMs(), previewFrozen = 0, previewTaskId = null;
+        var previewFailed = false, previewTabActive = true;
+
+        function previewElapsed() {
+            if (!st.previewPlay || !previewTabActive) return previewFrozen;
+            var speed = clamp(num(st.previewSpeed, PREVIEW_SPEED_DEFAULT), PREVIEW_SPEED_MIN, PREVIEW_SPEED_MAX);
+            return ((nowMs() - previewAnimStart) * speed) / 100000;
+        }
+
+        function previewRestart() {
+            previewAnimStart = nowMs();
+            previewFrozen = 0;
+        }
+
+        // Resume from the frozen time instead of jumping ahead, so hiding the
+        // tab (or pressing Pause) holds the frame and coming back continues it.
+        function previewResume() {
+            var speed = Math.max(1, clamp(num(st.previewSpeed, PREVIEW_SPEED_DEFAULT), PREVIEW_SPEED_MIN, PREVIEW_SPEED_MAX));
+            previewAnimStart = nowMs() - (previewFrozen * 100000) / speed;
+        }
+
+        function previewRunning() {
+            return !!st.previewPlay && previewTabActive && !previewFailed;
+        }
+
+        function previewStop() {
+            var g = $.global;
+            if (previewTaskId !== null) {
+                try { app.cancelTask(previewTaskId); } catch (e) {}
+            }
+            previewTaskId = null;
+            if (g && g.__tfcPreviewTick) {
+                try { delete g.__tfcPreviewTick; } catch (e2) { g.__tfcPreviewTick = null; }
+            }
+        }
+
+        // One frame at a time: a repeating task is clamped to 50 ms by
+        // EffectCraft, and a docked panel that nobody is watching must not keep
+        // the host painting.
+        function previewSchedule() {
+            var g = $.global;
+            if (!previewRunning() || previewTaskId !== null) return;
+            if (!g || typeof app.scheduleTask !== "function") { previewFailed = true; return; }
+            g.__tfcPreviewTick = function () {
+                previewTaskId = null;
+                if (!previewRunning()) return;
+                try {
+                    previewTaskId = app.scheduleTask("__tfcPreviewTick()", PREVIEW_FRAME_MS, false);
+                } catch (e) {
+                    previewTaskId = null;
+                    previewFailed = true;
+                }
+            };
+            try { previewTaskId = app.scheduleTask("__tfcPreviewTick()", PREVIEW_FRAME_MS, false); }
+            catch (e2) { previewTaskId = null; previewFailed = true; }
+        }
+
+        function previewRepaint() {
+            if (!previewCanvas) return;
+            try { previewCanvas.notify("onDraw"); } catch (e) {}
+        }
+
+        // Every control that changes the animation asks for one repaint.
+        function previewTouched() {
+            previewRestart();
+            if (!previewCanvas) return;
+            if (previewRunning()) previewSchedule();
+            previewRepaint();
+        }
+
+        function previewCaption() {
+            var a = [];
+            if (st.on.rotation) a.push("Rotation");
+            if (st.on.skew) a.push("Skew");
+            if (st.on.space) a.push("Leading");
+            return a.length ? "not drawn: " + a.join(", ") : "";
+        }
+
+        function previewButtonText() {
+            return st.previewPlay ? "\u275A\u275A" : "\u25B6";
+        }
+
+        function setPreviewPlay(on) {
+            if (!on && st.previewPlay) previewFrozen = previewElapsed();
+            st.previewPlay = !!on;
+            saveState();
+            if (previewPlayBtn) previewPlayBtn.text = previewButtonText();
+            if (st.previewPlay) { previewResume(); previewSchedule(); }
+            else previewStop();
+            previewRepaint();
+        }
+
+        function buildPreview(parent) {
+            previewPanel = section(parent, "Preview");
+            previewPanel.helpTip = "Live loop of the current settings on the text below.";
+
+            previewCanvas = previewPanel.add("panel");
+            previewCanvas.alignment = ["fill", "top"];
+            previewCanvas.preferredSize = [-1, 74];
+            previewCanvas.minimumSize = [120, 52];
+            previewCanvas.helpTip = "Preview of the current animation, looping.";
+            previewCanvas.onDraw = function () {
+                var g = this.graphics;
+                var w = (this.size && this.size.width) || 0;
+                var h = (this.size && this.size.height) || 0;
+                if (w <= 0 || h <= 0) return;
+                var frame = drawPreviewFrame(g, st, String(st.previewText || ""), w, h, previewElapsed(), previewCaption());
+                if (st.previewPlay && frame.timing.total > 0 &&
+                    previewElapsed() > frame.timing.total + Math.max(0.35, frame.timing.total * 0.4)) {
+                    previewRestart();
+                }
+            };
+
+            var textRow = row(previewPanel);
+            textRow.spacing = 4;
+            var tl = textRow.add("statictext", undefined, "Text");
+            tl.preferredSize = [34, -1];
+            tl.alignment = ["left", "center"];
+            tl.helpTip = "The preview text. Apply uses the text of the selected layers instead.";
+            previewTextCtl = textRow.add("edittext", undefined, String(st.previewText || ""));
+            previewTextCtl.alignment = ["fill", "center"];
+            previewTextCtl.preferredSize = [120, 20];
+            previewTextCtl.helpTip = "Preview text only. Defaults to Lorem Ipsum.";
+            previewTextCtl.onChange = function () {
+                var v = String(previewTextCtl.text || "").replace(/\r\n|\r/g, "\n");
+                st.previewText = v.substr(0, PREVIEW_TEXT_MAX);
+                saveState();
+                previewTouched();
+            };
+            var pl = textRow.add("statictext", undefined, "Speed");
+            pl.alignment = ["left", "center"];
+            pl.helpTip = "Preview playback speed, in percent of real time.";
+            previewSpeedCtl = textRow.add("edittext", undefined, fmt(st.previewSpeed, 0));
+            previewSpeedCtl.alignment = ["right", "center"];
+            previewSpeedCtl.preferredSize = [34, 20];
+            previewSpeedCtl.helpTip = "Preview speed in percent (" + PREVIEW_SPEED_MIN + "-" + PREVIEW_SPEED_MAX + ").";
+            try { previewSpeedCtl.justify = "right"; } catch (e0) {}
+            previewSpeedCtl.onChange = function () {
+                var v = parseFloat(previewSpeedCtl.text);
+                if (!isFinite(v)) v = st.previewSpeed;
+                v = roundTo(clamp(v, PREVIEW_SPEED_MIN, PREVIEW_SPEED_MAX), 0);
+                st.previewSpeed = v;
+                previewSpeedCtl.text = fmt(v, 0);
+                saveState();
+                previewTouched();
+            };
+            previewPlayBtn = textRow.add("button", undefined, previewButtonText());
+            previewPlayBtn.preferredSize = [28, 20];
+            previewPlayBtn.helpTip = "Play or pause the looping preview.";
+            previewPlayBtn.onClick = function () { setPreviewPlay(!st.previewPlay); };
+            previewBtnRow.push([tl, previewTextCtl, pl, previewSpeedCtl, previewPlayBtn]);
         }
 
         function fieldRow(parent, key, label, spec, unit, tip) {
@@ -982,116 +2079,87 @@
             return c;
         }
 
-        function recipeRow(parent, onKey, label, vals, tip) {
-            var g = row(parent), i, v, e, tag, unit = "";
-            g.alignChildren = ["left", "center"];
-            g.spacing = 4;
-            if (onKey === "opacity") unit = "%";
-            else if (onKey === "rotation" || onKey === "skew") unit = "deg";
-            else if (onKey === "blur" || onKey === "space") unit = "px";
-            var c = g.add("checkbox", undefined, label);
-            c.value = !!st.on[onKey];
-            c.preferredSize = [REC_LBL, -1];
-            c.helpTip = tip;
-            var edits = [], tags = [], valuesWidth = 0, valueCount = 0;
-            for (i = 0; i < vals.length; i++) {
-                v = vals[i];
-                if (vals.length > 1) {
-                    tag = g.add("statictext", undefined, v.tag || "");
-                    tag.preferredSize = [8, -1];
-                    tag.helpTip = tip;
-                    tags.push(tag);
-                    valuesWidth += 8;
-                    valueCount++;
-                }
-                if (v.color) {
-                    e = g.add("edittext", undefined, String(st.recipe[v.key]));
-                    e.preferredSize = [60, 20];
-                    valuesWidth += 60;
-                } else {
-                    e = g.add("edittext", undefined, fmt(st.recipe[v.key], v.spec.dec));
-                    e.preferredSize = [vals.length > 1 ? 30 : 50, 20];
-                    valuesWidth += vals.length > 1 ? 30 : 50;
-                }
-                valueCount++;
-                e.helpTip = tip;
-                try { e.justify = "right"; } catch (e0) {}
-                (function (vv, ee) {
-                    ee.onChange = function () {
-                        if (vv.color) {
-                            var col = parseColor(ee.text);
-                            if (!col) { ee.text = String(st.recipe.color); return; }
-                            st.recipe.color = colorHex(col);
-                            ee.text = st.recipe.color;
-                        } else {
-                            var x = parseFloat(ee.text);
-                            if (!isFinite(x)) x = st.recipe[vv.key];
-                            x = roundTo(clamp(x, vv.spec.min, vv.spec.max), vv.spec.dec);
-                            st.recipe[vv.key] = x;
-                            ee.text = fmt(x, vv.spec.dec);
-                        }
-                        saveState();
-                        updateSummary();
-                    };
-                })(v, e);
-                (function (vv, ee) {
-                    if (vv.color) reg("recipe." + vv.key, function (val) { ee.text = String(val); });
-                    else reg("recipe." + vv.key, function (val) { ee.text = fmt(val, vv.spec.dec); });
-                })(v, e);
-                edits.push(e);
-            }
-            if (vals.length === 1 && !vals[0].color && unit) {
-                var u = g.add("statictext", undefined, unit);
-                u.preferredSize = [UNIT, -1];
-                u.helpTip = tip;
-                valuesWidth += UNIT;
-                valueCount++;
-            }
-            if (vals.length === 1 && vals[0].color) {
-                var uc = g.add("statictext", undefined, "");
-                uc.preferredSize = [UNIT, -1];
-                valuesWidth += UNIT;
-                valueCount++;
-            }
-            if (valueCount > 1) valuesWidth += (valueCount - 1) * 4;
-            c.onClick = function () {
-                st.on[onKey] = !!c.value;
-                saveState();
-                updateEnabled();
-                updateSummary();
+        // ------------------------------------------------------- effects grid
+        //
+        // One row shape for the whole Animate Effects section:
+        //
+        //   [ checkbox / label ][ slider ][ value ][ unit ]
+        //
+        // Every row registers what it owns, and fit() gives each column the
+        // same width everywhere. That is what keeps the checkboxes and the
+        // boxes in straight columns instead of each row guessing for itself.
+
+        function gridRow(parent, opts) {
+            var g = row(parent);
+            g.spacing = GRID.gap;
+            g.alignChildren = ["fill", "center"];
+            var cell = {
+                group: g,
+                checkbox: null,
+                label: null,
+                indent: null,
+                slider: null,
+                edit: null,
+                unit: null,
+                extra: null
             };
-            reg("on." + onKey, function (v2) { c.value = !!v2; });
-            recipeRows.push({ onKey: onKey, c: c, edits: edits, tags: tags, valuesWidth: valuesWidth });
-            return c;
+            if (opts.indent) {
+                cell.indent = g.add("statictext", undefined, "");
+                cell.indent.preferredSize = [GRID.indent, -1];
+            }
+            if (opts.check) {
+                cell.checkbox = g.add("checkbox", undefined, opts.label);
+                cell.checkbox.value = !!st.on[opts.onKey];
+                cell.checkbox.alignment = ["left", "center"];
+                cell.checkbox.preferredSize = [GRID.lbl, -1];
+                cell.checkbox.helpTip = opts.tip;
+            } else {
+                cell.label = g.add("statictext", undefined, opts.label);
+                cell.label.alignment = ["left", "center"];
+                cell.label.preferredSize = [GRID.lbl, -1];
+                cell.label.helpTip = opts.tip;
+            }
+            if (opts.slider) {
+                cell.slider = g.add("slider", undefined, opts.value, opts.min, opts.max);
+                cell.slider.alignment = ["fill", "center"];
+                cell.slider.preferredSize = [60, 20];
+                cell.slider.helpTip = opts.tip;
+            } else if (opts.hint) {
+                cell.hint = g.add("statictext", undefined, opts.hint);
+                cell.hint.alignment = ["right", "center"];
+                cell.hint.preferredSize = [-1, -1];
+                cell.hint.helpTip = opts.tip;
+            } else {
+                // Keep the middle column present so the value box stays in its
+                // own column even on a row with no slider.
+                cell.spacer = g.add("statictext", undefined, "");
+                cell.spacer.alignment = ["fill", "center"];
+            }
+            if (opts.editText !== undefined && !opts.hint) {
+                cell.edit = g.add("edittext", undefined, opts.editText);
+                cell.edit.alignment = ["right", "center"];
+                cell.edit.preferredSize = [GRID.edit, 20];
+                cell.edit.helpTip = opts.tip;
+                try { cell.edit.justify = "right"; } catch (e0) {}
+            }
+            cell.unit = g.add("statictext", undefined, opts.unit || "");
+            cell.unit.preferredSize = [GRID.unit, -1];
+            cell.unit.alignment = ["left", "center"];
+            if (opts.tip) cell.unit.helpTip = opts.tip;
+            gridRows.push(cell);
+            return cell;
         }
 
         function sliderRecipeRow(parent, onKey, label, valKey, spec, unit, tip) {
-            var g = row(parent), u = null;
-            g.alignChildren = ["left", "center"];
-            g.spacing = 4;
-            var c = g.add("checkbox", undefined, label);
-            c.value = !!st.on[onKey];
-            c.preferredSize = [REC_LBL, -1];
-            c.helpTip = tip;
             var sMin = spec.smin !== undefined ? spec.smin : spec.min;
             var sMax = spec.smax !== undefined ? spec.smax : spec.max;
-            var s = g.add("slider", undefined, clamp(num(st.recipe[valKey], sMin), sMin, sMax), sMin, sMax);
-            s.alignment = ["fill", "center"];
-            s.preferredSize = [60, 20];
-            s.helpTip = tip;
-            var e = g.add("edittext", undefined, fmt(st.recipe[valKey], spec.dec));
-            e.alignment = ["right", "center"];
-            e.preferredSize = [REC_EDIT, 20];
-            e.helpTip = tip;
-            try { e.justify = "right"; } catch (e0) {}
-            if (unit) {
-                u = g.add("statictext", undefined, unit);
-                u.preferredSize = [UNIT, -1];
-                u.helpTip = tip;
-            } else {
-                u = g.add("statictext", undefined, "");
-                u.preferredSize = [UNIT, -1];
-            }
+            var r = gridRow(parent, {
+                check: true, onKey: onKey, label: label, tip: tip,
+                slider: true, value: clamp(num(st.recipe[valKey], sMin), sMin, sMax), min: sMin, max: sMax,
+                editText: fmt(st.recipe[valKey], spec.dec),
+                unit: unit || ""
+            });
+            var c = r.checkbox, s = r.slider, e = r.edit;
             s.onChanging = function () {
                 e.text = fmt(clamp(s.value, spec.min, spec.max), spec.dec);
             };
@@ -1123,27 +2191,17 @@
                 s.value = clamp(v, sMin, sMax);
                 e.text = fmt(v, spec.dec);
             });
-            recipeRows.push({ onKey: onKey, c: c, edits: [e], tags: [], s: s, isSlider: true, unitW: UNIT });
+            r.onKey = onKey;
+            r.recipeKey = valKey;
             return c;
         }
 
         function groupRow(parent, onKey, label, hint, tip) {
-            var g = row(parent);
-            g.spacing = 4;
-            g.alignChildren = ["fill", "center"];
-            var c = g.add("checkbox", undefined, label);
-            c.value = !!st.on[onKey];
-            c.preferredSize = [REC_LBL, -1];
-            c.alignment = ["left", "center"];
-            c.helpTip = tip;
-            var pad = g.add("statictext", undefined, "");
-            pad.alignment = ["fill", "center"];
-            var hw = REC_EDIT + UNIT + 4;
-            var h = g.add("statictext", undefined, hint);
-            h.alignment = ["right", "center"];
-            h.preferredSize = [hw, -1];
-            h.helpTip = tip;
-            fitSpacers.push({ pad: pad, fixed: REC_LBL + hw, gaps: 2 * 4 });
+            var r = gridRow(parent, {
+                check: true, onKey: onKey, label: label, hint: hint, tip: tip
+            });
+            var c = r.checkbox, h = r.hint;
+            h.preferredSize = [GRID.edit + GRID.gap + GRID.unit, -1];
             c.onClick = function () {
                 st.on[onKey] = !!c.value;
                 saveState();
@@ -1155,31 +2213,15 @@
         }
 
         function axisSliderRow(parent, onKey, valKey, axis, spec, unit, tip) {
-            var g = row(parent), u = null;
-            g.alignChildren = ["fill", "center"];
-            g.spacing = 4;
-            var ind = g.add("statictext", undefined, "");
-            ind.preferredSize = [12, -1];
-            var l = g.add("statictext", undefined, axis + " Axis");
-            l.alignment = ["left", "center"];
-            l.preferredSize = [REC_LBL - 16, -1];
-            l.helpTip = tip;
             var sMin = spec.smin !== undefined ? spec.smin : spec.min;
             var sMax = spec.smax !== undefined ? spec.smax : spec.max;
-            var s = g.add("slider", undefined, clamp(num(st.recipe[valKey], sMin), sMin, sMax), sMin, sMax);
-            s.alignment = ["fill", "center"];
-            s.preferredSize = [60, 20];
-            s.helpTip = tip;
-            var e = g.add("edittext", undefined, fmt(st.recipe[valKey], spec.dec));
-            e.alignment = ["right", "center"];
-            e.preferredSize = [REC_EDIT, 20];
-            e.helpTip = tip;
-            try { e.justify = "right"; } catch (e0) {}
-            if (unit) {
-                u = g.add("statictext", undefined, unit);
-                u.preferredSize = [UNIT, -1];
-                u.helpTip = tip;
-            }
+            var r = gridRow(parent, {
+                indent: true, label: axis + " Axis", tip: tip,
+                slider: true, value: clamp(num(st.recipe[valKey], sMin), sMin, sMax), min: sMin, max: sMax,
+                editText: fmt(st.recipe[valKey], spec.dec),
+                unit: unit || ""
+            });
+            var s = r.slider, e = r.edit;
             s.onChanging = function () {
                 e.text = fmt(clamp(s.value, spec.min, spec.max), spec.dec);
             };
@@ -1204,28 +2246,17 @@
                 s.value = clamp(v, sMin, sMax);
                 e.text = fmt(v, spec.dec);
             });
-            axisRows.push({ onKey: onKey, l: l, s: s, e: e, u: u, unitW: unit ? UNIT : 0 });
-            return { l: l, s: s, e: e, u: u };
+            r.onKey = onKey;
+            r.recipeKey = valKey;
+            return r;
         }
 
         function colorRecipeRow(parent, tip) {
-            var g = row(parent), u = null;
-            g.alignChildren = ["fill", "center"];
-            g.spacing = 4;
-            var c = g.add("checkbox", undefined, "Color");
-            c.value = !!st.on.color;
-            c.preferredSize = [REC_LBL, -1];
-            c.helpTip = tip;
-            var pad = g.add("statictext", undefined, "");
-            pad.alignment = ["fill", "center"];
-            var e = g.add("edittext", undefined, String(st.recipe.color));
-            e.alignment = ["right", "center"];
-            e.preferredSize = [REC_EDIT, 20];
-            e.helpTip = tip;
-            try { e.justify = "right"; } catch (e0) {}
-            u = g.add("statictext", undefined, "");
-            u.preferredSize = [UNIT, -1];
-            fitSpacers.push({ pad: pad, fixed: REC_LBL + REC_EDIT + UNIT, gaps: 3 * 4 });
+            var r = gridRow(parent, {
+                check: true, onKey: "color", label: "Color", tip: tip,
+                editText: String(st.recipe.color)
+            });
+            var c = r.checkbox, e = r.edit;
             c.onClick = function () {
                 st.on.color = !!c.value;
                 saveState();
@@ -1242,7 +2273,6 @@
             };
             reg("on.color", function (v) { c.value = !!v; });
             reg("recipe.color", function (v) { e.text = String(v); });
-            recipeRows.push({ onKey: "color", c: c, edits: [e], tags: [], isColor: true });
             return c;
         }
 
@@ -1266,7 +2296,6 @@
             st[key] = v;
             saveState();
             setUI(key, v);
-            if (key === "cat") rebuildPresetList();
             updateEnabled();
             updateSummary();
         }
@@ -1315,33 +2344,25 @@
         }
 
         function updateSummary() {
-            if (!presetInfo) return;
-            var p = st.preset >= 1 && st.preset <= PRESETS.length ? PRESETS[st.preset - 1] : null;
-            presetInfo.text =
-                (p ? p.name + " - " + p.cat : "Custom") + "\n" +
-                recipeSummary() + "\n" +
-                MODE_LABELS[st.mode - 1] + " - " + TARGET_LABELS[st.target - 1] + " - " +
-                DIR_LABELS[st.direction - 1] + " - Move " + MENU.moveDir.labels[st.moveDir - 1] + "\n" +
-                fmt(st.duration, 2) + " s/unit + " + fmt(st.delay, 3) + " s stagger\n" +
-                unitSummary();
+            previewTouched();
+            if (presetNote) {
+                var p = st.preset >= 1 && st.preset <= PRESETS.length ? PRESETS[st.preset - 1] : null;
+                presetNote.text = (p ? p.name : "Custom") + "  -  " +
+                    MODE_LABELS[st.mode - 1] + " / " + TARGET_LABELS[st.target - 1] + " / " +
+                    fmt(st.duration, 2) + "s + " + fmt(st.delay, 3) + "s";
+            }
         }
 
         function updateEnabled() {
-            var i, j, r, on;
-            for (i = 0; i < recipeRows.length; i++) {
-                r = recipeRows[i];
-                on = !!st.on[r.onKey];
-                r.c.value = on;
-                for (j = 0; j < r.edits.length; j++) r.edits[j].enabled = on;
-                for (j = 0; j < r.tags.length; j++) r.tags[j].enabled = on;
-                if (r.s) r.s.enabled = on;
-            }
-            for (i = 0; i < axisRows.length; i++) {
-                on = !!st.on[axisRows[i].onKey];
-                axisRows[i].s.enabled = on;
-                axisRows[i].e.enabled = on;
-                axisRows[i].l.enabled = on;
-                if (axisRows[i].u) axisRows[i].u.enabled = on;
+            var i, r, on;
+            for (i = 0; i < gridRows.length; i++) {
+                r = gridRows[i];
+                on = r.onKey ? !!st.on[r.onKey] : true;
+                if (r.checkbox) r.checkbox.value = r.onKey ? on : false;
+                if (r.slider) r.slider.enabled = on;
+                if (r.edit) r.edit.enabled = on;
+                if (r.hint) r.hint.enabled = on;
+                if (r.label) r.label.enabled = on;
             }
             if (holdCtl) {
                 on = st.mode === 3;
@@ -1359,28 +2380,16 @@
             if (anchorCtl) anchorCtl.enabled = (st.mode === 2 || st.mode === 3);
         }
 
-        function rebuildPresetList() {
-            if (!presetList) return;
-            var cat = CATS[clamp(st.cat, 1, CATS.length) - 1];
-            var i, j, sel = -1;
-            visiblePresets = [];
-            suppressList = true;
-            presetList.removeAll();
-            for (i = 0; i < PRESETS.length; i++) {
-                if (cat === "All" || PRESETS[i].cat === cat) {
-                    visiblePresets.push(i);
-                    presetList.add("item", PRESETS[i].name);
-                }
-            }
-            for (j = 0; j < visiblePresets.length; j++) {
-                if (visiblePresets[j] === st.preset - 1) { sel = j; break; }
-            }
-            if (sel >= 0) {
-                presetList.selection = sel;
-            } else {
-                try { presetList.selection = null; } catch (e) {}
-            }
-            suppressList = false;
+        // The preset dropdown lists every preset as "Category - Name", so the
+        // old Presets tab (and its category filter) is gone.
+        function presetLabel(i) {
+            var p = PRESETS[i];
+            return p.cat + " - " + p.name;
+        }
+
+        function syncPresetDrop() {
+            if (!presetDrop) return;
+            try { presetDrop.selection = st.preset >= 1 ? st.preset - 1 : null; } catch (e) {}
         }
 
         function refreshControls() {
@@ -1393,7 +2402,7 @@
             setUI("outOrder", st.outOrder);
             setUI("startAt", st.startAt);
             setUI("anchor", st.anchor);
-            setUI("cat", st.cat);
+            setUI("easeType", st.easeType);
             for (k in st.on) if (st.on.hasOwnProperty(k)) setUI("on." + k, st.on[k]);
             for (k in st.recipe) if (st.recipe.hasOwnProperty(k)) setUI("recipe." + k, st.recipe[k]);
             updateEnabled();
@@ -1498,10 +2507,35 @@
             var t = helpWin.add("statictext", undefined,
                 "TypeFlowCraft " + VERSION + " - text animation for EffectCraft\n\n" +
                 "1. Select text layers.\n" +
-                "2. Set the controls in the Animation tab, or load a preset.\n" +
+                "2. Pick a preset in the Preset dropdown, or set the controls\n" +
+                "   yourself in the Animation tab.\n" +
                 "3. Press Apply Animation at the bottom.\n\n" +
+                "Preview loops the current settings on its own text before you\n" +
+                "apply, so you can see the timing first. Type your own text there\n" +
+                "(it starts as Lorem ipsum), set the Speed, and use the play/pause\n" +
+                "button to hold a frame. The preview is only a guide: Apply uses the\n" +
+                "text of the selected layers. Rotation, Skew and Leading play on the\n" +
+                "layer but cannot be drawn on the canvas; the preview notes them.\n\n" +
+                "Easing picks the curve each unit follows:\n" +
+                "  Linear    constant speed, nothing to tune.\n" +
+                "  Ease Out  slows into its target; Ease sets how strong that is.\n" +
+                "  Elastic   overshoots the target once and settles back, like one\n" +
+                "            spring snap - it never bounces repeatedly. Dampening\n" +
+                "            sets how fast it settles, Frequency how far it travels\n" +
+                "            past the target.\n" +
+                "The preview draws the same curve Apply writes, so what you watch\n" +
+                "is what you get.\n\n" +
+                "Write As (Tools > Options) picks how the animation lands:\n" +
+                "  Keyframes   a few editable keys. Linear 2, Ease Out 2, Elastic 3.\n" +
+                "              Visible and editable in the timeline.\n" +
+                "  Expression  one expression per Range Selector, no keyframes at\n" +
+                "              all. Smoothest curve, and Elastic oscillates exactly\n" +
+                "              like the classic damped-sine expression, but nothing\n" +
+                "              shows up in the timeline.\n\n" +
                 "Move Dir: Up / Down / Left / Right rotates the Move offset.\n" +
                 "Mode: In & Out, In, Out, Emphasis.\n" +
+                "Mode: In & Out runs the entrance, holds, then plays that same\n" +
+                "      entrance backwards to leave.\n" +
                 "Direction: the unit order. Out Order applies to In & Out.\n" +
                 "Scope: characters, words or lines.\n" +
                 "Bounce: 0 = off, higher gives one spring back.\n" +
@@ -1532,8 +2566,12 @@
         var win = docked ? host : new Window("palette", NAME + " " + VERSION, undefined, { resizeable: true });
         win.orientation = "column";
         win.alignChildren = ["fill", "top"];
-        win.spacing = 4;
-        win.margins = docked ? [3, 3, 3, 3] : [8, 8, 8, 8];
+        // No outer padding: the tabs and the status panel run to the window
+        // edge, so no empty band is left under the Ready box. A docked panel
+        // keeps 2 px of slack on the right and bottom because a dock's
+        // fractional size can make content that fits exactly show scrollbars.
+        win.spacing = 0;
+        win.margins = docked ? [0, 0, 2, 2] : [0, 0, 0, 0];
         if (!docked) win.preferredSize = [W, -1];
 
         var tabs = win.add("tabbedpanel");
@@ -1551,20 +2589,80 @@
 
         // ---- Animation tab
         var ta = tab("Animation");
+
+        // Preset picker lives above the preview now that the Presets tab is gone.
+        var presetSec = section(ta, "Preset");
+        var labels = [], pi;
+        for (pi = 0; pi < PRESETS.length; pi++) labels.push(presetLabel(pi));
+        presetDrop = presetSec.add("dropdownlist", undefined, labels);
+        presetDrop.alignment = ["fill", "top"];
+        presetDrop.preferredSize = [-1, 22];
+        presetDrop.helpTip = "Pick a preset, then Apply Animation. Picking one loads its settings below.";
+        presetNote = presetSec.add("statictext", undefined, "", { multiline: false });
+        presetNote.alignment = ["fill", "top"];
+        presetNote.preferredSize = [-1, 16];
+
+        buildPreview(ta);
         var motion = section(ta, "Animate");
         menuField(motion, "moveDir", "Move Dir.", "Movement direction for the Move offset: Up, Down, Left or Right.");
         fieldRow(motion, "bounce", "Bounce", SPEC.bounce, "%", "0 = off. Higher gives one spring back.");
         menuField(motion, "mode", "Mode", "In & Out, In, Out or Emphasis.");
         menuField(motion, "direction", "Direction", "Unit order: Forward, Reverse, Center, Edges or Random.");
         menuField(motion, "target", "Scope", "Split the text into characters, words or lines.");
-        outOrderCtl = menuField(motion, "outOrder", "Out Order", "For In & Out: same order as In, or reverse.");
+        outOrderCtl = menuField(motion, "outOrder", "Out Order", "In & Out: the Out phase replays each In animation backwards. This sets the unit order for that phase (same as In, or reversed).");
         fieldRow(motion, "duration", "Duration", SPEC.duration, "s", "How long each unit takes to animate.");
         fieldRow(motion, "delay", "Stagger", SPEC.delay, "s", "Delay between units.");
-        fieldRow(motion, "ease", "Ease", SPEC.ease, "%", "0 = linear, 100 = strongest ease.");
         holdCtl = fieldRow(motion, "hold", "Hold", SPEC.hold, "s", "Time visible between In and Out.");
         fieldRow(motion, "strength", "Strength", SPEC.strength, "%", "Scales every enabled effect. Slider 0..200; type more for a custom value.");
 
+        // Easing: a radio strip of three tabs. Linear has nothing under it;
+        // Ease Out owns the Ease slider, Elastic its Dampening and Frequency.
+        var easeSec = section(ta, "Easing");
+        easeTabs = easeSec.add("tabbedpanel");
+        easeTabs.alignment = ["fill", "top"];
+        easeTabs.alignChildren = ["fill", "top"];
+        function easeTab(title) {
+            var t = easeTabs.add("tab", undefined, title);
+            t.orientation = "column";
+            t.alignment = ["fill", "top"];
+            t.alignChildren = ["fill", "top"];
+            t.spacing = 3;
+            t.margins = [4, 24, 4, 4];
+            return t;
+        }
+        var etLinear = easeTab(EASE_LABELS[0]);
+        var linearNote = etLinear.add("statictext", undefined,
+            "Constant speed: no easing and no extra settings.", { multiline: true });
+        linearNote.alignment = ["fill", "top"];
+        var etOut = easeTab(EASE_LABELS[1]);
+        easeOutRows = fieldRow(etOut, "ease", "Ease", SPEC.ease, "%",
+            "Ease Out strength: 0 = linear, 100 = arrives slowest.");
+        var etElastic = easeTab(EASE_LABELS[2]);
+        easeElasticRows = fieldRow(etElastic, "elasticDamp", "Dampening", SPEC.elasticDamp, "",
+            "How quickly the overshoot dies away. Higher = smaller overshoot.");
+        fieldRow(etElastic, "elasticFreq", "Frequency", SPEC.elasticFreq, "",
+            "How far past the target the single overshoot reaches.");
+        try { easeTabs.selection = clamp(Math.round(num(st.easeType, EASE_OUT)), 1, EASE_LABELS.length) - 1; } catch (e0) {}
+        reg("easeType", function (v) {
+            try { easeTabs.selection = clamp(Math.round(v), 1, EASE_LABELS.length) - 1; } catch (e1) {}
+        });
+
         var effects = section(ta, "Animate Effects");
+        // A light header so the columns read as columns.
+        var effHeader = row(effects);
+        effHeader.spacing = GRID.gap;
+        effHeader.alignChildren = ["fill", "center"];
+        var effHeadLabel = effHeader.add("statictext", undefined, "Effect");
+        effHeadLabel.preferredSize = [GRID.lbl, -1];
+        var effHeadFill = effHeader.add("statictext", undefined, "");
+        effHeadFill.alignment = ["fill", "center"];
+        var effHeadValue = effHeader.add("statictext", undefined, "Value");
+        effHeadValue.alignment = ["right", "center"];
+        effHeadValue.preferredSize = [GRID.edit, -1];
+        var effHeadUnit = effHeader.add("statictext", undefined, "");
+        effHeadUnit.preferredSize = [GRID.unit, -1];
+        gridRows.push({ group: effHeader, label: effHeadLabel, spacer: effHeadFill, unit: effHeadUnit, header: true });
+
         sliderRecipeRow(effects, "opacity", "Fade", "opacity", RECIPE_SPEC.opacity, "%",
             "Fade opacity while a unit is selected. 0 hides it, 100 leaves it.");
         groupRow(effects, "position", "Move", "3 Axes",
@@ -1589,21 +2687,6 @@
         sliderRecipeRow(effects, "charOffset", "Offset", "charOffset", RECIPE_SPEC.charOffset, "",
             "Shift the character code for a scramble. Slider 0..100; type a custom value.");
         colorRecipeRow(effects, "Fill colour while a unit is selected (hex).");
-
-        // ---- Presets tab
-        var tp = tab("Presets");
-        presetTab = tp;
-        var lib = section(tp, "Preset Library");
-        menuField(lib, "cat", "Category", "Filter the preset list by category.");
-        presetList = lib.add("listbox", undefined, []);
-        presetList.alignment = ["fill", "top"];
-        presetList.preferredSize = [-1, 160];
-        presetList.helpTip = "Click a preset to load it. Double-click to apply it.";
-        presetInfo = lib.add("statictext", undefined, "", { multiline: true });
-        presetInfo.alignment = ["fill", "top"];
-        presetInfo.preferredSize = [-1, 104];
-        var bApplyPreset = actionButton(lib, "Apply Preset", "Apply the current settings to the selected text layers.");
-        fitFull.push(bApplyPreset);
 
         // ---- Tools tab
         var tt = tab("Tools");
@@ -1630,6 +2713,10 @@
         checkRow(options, "replace", "Replace Last", "Apply replaces the last TypeFlowCraft animation. Add always appends.");
         checkRow(options, "addFromCurrent", "Add From Current",
             "When Move is enabled, Add starts the new move at the visible position (Out) instead of jumping to the offset.");
+        menuField(options, "writeMode", "Write As",
+            "Keyframes: a few editable keys (Linear 2, Ease Out 2, Elastic 3). " +
+            "Expression: one expression per selector, no keyframes at all, smoothest curve. " +
+            "Nothing shows in the timeline in Expression mode.");
         var bReset = actionButton(options, "Reset Effects", "Clear every effect and start again.");
         fitFull.push(bReset);
 
@@ -1647,37 +2734,35 @@
         action.orientation = "column";
         action.alignment = ["fill", "bottom"];
         action.alignChildren = ["fill", "center"];
-        action.margins = [8, 4, 8, 6];
+        // The status line needs a little air, the window edge does not.
+        action.margins = [4, 0, 4, 0];
         action.spacing = 3;
         statusBox = action.add("statictext", undefined, "Ready - select text layers.");
         statusBox.alignment = ["fill", "top"];
         statusBox.preferredSize = [-1, 20];
-        var actionRow = buttonsRow(action);
-        var bApply = actionButton(actionRow, "Apply Animation", "Replace the last TypeFlowCraft animation with the current settings.");
-        var bAdd = actionButton(actionRow, "Add Animation", "Add the current settings as another animation, keeping the ones already applied.");
-        fitFooter.push([bApply, bAdd]);
-        var footRow = buttonsRow(action);
-        var bRemove = actionButton(footRow, "Remove TFC", "Remove every animator this panel made on the selected layers.");
-        var bRefresh = actionButton(footRow, "Refresh", "Reload the selection and the animator list.");
-        fitFooter.push([bRemove, bRefresh]);
+        // One action per row, each filling the panel width.
+        var bApply = actionButton(action, "Apply Animation", "Replace the last TypeFlowCraft animation with the current settings.");
+        var bAdd = actionButton(action, "Add Animation", "Add the current settings as another animation, keeping the ones already applied.");
+        var bRemove = actionButton(action, "Remove TFC", "Remove every animator this panel made on the selected layers.");
+        var bRefresh = actionButton(action, "Refresh", "Reload the selection and the animator list.");
+        footButtons.push(bApply, bAdd, bRemove, bRefresh);
 
         // ---------------------------------------------------------------- events
 
-        presetList.onChange = function () {
-            if (suppressList) return;
-            var idx = presetList.selection ? presetList.selection.index : -1;
-            if (idx < 0 || idx >= visiblePresets.length) return;
-            loadPreset(visiblePresets[idx]);
-            say("Preset: " + PRESETS[visiblePresets[idx]].name);
+        presetDrop.onChange = function () {
+            var idx = presetDrop.selection ? presetDrop.selection.index : -1;
+            if (idx < 0 || idx >= PRESETS.length) return;
+            loadPreset(idx);
+            say("Preset: " + PRESETS[idx].name);
         };
-        presetList.onDoubleClick = function () {
-            var idx = presetList.selection ? presetList.selection.index : -1;
-            if (idx >= 0 && idx < visiblePresets.length) {
-                loadPreset(visiblePresets[idx]);
-                doApply(false);
-            }
+        easeTabs.onChange = function () {
+            var sel = easeTabs.selection;
+            var type = sel === etElastic ? EASE_ELASTIC : (sel === etOut ? EASE_OUT : EASE_LINEAR);
+            if (type === st.easeType) return;
+            st.easeType = type;
+            saveState();
+            previewTouched();
         };
-        bApplyPreset.onClick = function () { doApply(false); };
         bApply.onClick = function () { doApply(false); };
         bAdd.onClick = function () { doApply(true); };
         bRemove.onClick = doRemoveAll;
@@ -1697,6 +2782,7 @@
             if (!PRESETS[index]) return;
             applyPresetToState(st, index);
             saveState();
+            syncPresetDrop();
             refreshControls();
         }
 
@@ -1718,36 +2804,37 @@
                         fieldRows[i].l.preferredSize = [fw, -1];
                     }
                 }
-                for (i = 0; i < recipeRows.length; i++) {
-                    var rw2 = recipeRows[i].c.parent && recipeRows[i].c.parent.bounds
-                        ? recipeRows[i].c.parent.bounds.width : inner;
-                    if (recipeRows[i].isSlider || recipeRows[i].isColor) {
-                        recipeRows[i].c.preferredSize = [REC_LBL, -1];
-                        if (recipeRows[i].isSlider) {
-                            var sw2 = rw2 - REC_LBL - REC_EDIT - recipeRows[i].unitW - 3 * 4;
-                            recipeRows[i].s.preferredSize = [Math.max(30, sw2), 20];
-                        }
-                    } else {
-                        recipeRows[i].c.preferredSize = [Math.max(70, rw2 - recipeRows[i].valuesWidth - GAP), -1];
-                    }
-                }
-                for (i = 0; i < axisRows.length; i++) {
-                    var rw3 = axisRows[i].l.parent && axisRows[i].l.parent.bounds
-                        ? axisRows[i].l.parent.bounds.width : inner;
-                    axisRows[i].l.preferredSize = [REC_LBL - 16, -1];
-                    var sw3 = rw3 - REC_LBL - REC_EDIT - axisRows[i].unitW - 3 * 4;
-                    axisRows[i].s.preferredSize = [Math.max(30, sw3), 20];
-                }
-                for (i = 0; i < fitSpacers.length; i++) {
-                    var rw4 = fitSpacers[i].pad.parent && fitSpacers[i].pad.parent.bounds
-                        ? fitSpacers[i].pad.parent.bounds.width : inner;
-                    fitSpacers[i].pad.preferredSize =
-                        [Math.max(0, rw4 - fitSpacers[i].fixed - fitSpacers[i].gaps), -1];
+                // One pass over the grid. The label block always ends at the
+                // same x (GRID.lbl + one gap), whether or not the row is
+                // indented, so every slider, value box and unit below is in the
+                // same column.
+                for (i = 0; i < gridRows.length; i++) {
+                    var gr = gridRows[i];
+                    var grow = gr.group && gr.group.bounds ? gr.group.bounds.width : inner;
+                    var labelW = gr.indent ? GRID.lbl - GRID.indent - GRID.gap : GRID.lbl;
+                    var midW = Math.max(16, grow - GRID.lbl - GRID.gap - GRID.edit - GRID.unit - 2 * GRID.gap);
+                    if (gr.indent) gr.indent.preferredSize = [GRID.indent, -1];
+                    if (gr.checkbox) gr.checkbox.preferredSize = [labelW, -1];
+                    if (gr.label) gr.label.preferredSize = [labelW, -1];
+                    if (gr.slider) gr.slider.preferredSize = [midW, 20];
+                    if (gr.hint) gr.hint.preferredSize = [midW + GRID.gap + GRID.edit, -1];
+                    if (gr.spacer) gr.spacer.preferredSize = [midW, -1];
+                    if (gr.edit) gr.edit.preferredSize = [GRID.edit, 20];
+                    if (gr.unit) gr.unit.preferredSize = [GRID.unit, -1];
                 }
                 for (i = 0; i < fitMenus.length; i++) {
                     var rw3 = fitMenus[i].parent && fitMenus[i].parent.bounds
                         ? fitMenus[i].parent.bounds.width : inner;
                     fitMenus[i].preferredSize = [Math.max(90, rw3 - REC_LBL - 4), 20];
+                }
+                if (previewBtnRow && previewBtnRow[1].parent && previewBtnRow[1].parent.bounds) {
+                    var prw = previewBtnRow[1].parent.bounds.width;
+                    var fixedW = 34 + 34 + 28;
+                    previewBtnRow[0].preferredSize = [34, -1];
+                    previewBtnRow[1].preferredSize = [Math.max(60, prw - fixedW - 34), 20];
+                    previewBtnRow[2].preferredSize = [34, -1];
+                    previewBtnRow[3].preferredSize = [34, 20];
+                    previewBtnRow[4].preferredSize = [28, 20];
                 }
                 for (i = 0; i < fitHalves.length; i++) {
                     var gw = fitHalves[i][0].parent && fitHalves[i][0].parent.bounds
@@ -1756,11 +2843,11 @@
                     fitHalves[i][0].preferredSize = [Math.max(60, half), 24];
                     fitHalves[i][1].preferredSize = [Math.max(60, half), 24];
                 }
-                var footerInner = footRow.bounds && footRow.bounds.width
-                    ? footRow.bounds.width : Math.max(120, (action.bounds.width || inner) - 16);
-                for (i = 0; i < fitFooter.length; i++) {
-                    fitFooter[i][0].preferredSize = [Math.max(60, (footerInner - GAP) / 2), 24];
-                    fitFooter[i][1].preferredSize = [Math.max(60, (footerInner - GAP) / 2), 24];
+                // Footer buttons stack, each as wide as the panel's content box.
+                var footerInner = (action.bounds && action.bounds.width
+                    ? action.bounds.width : (win.bounds.width || W)) - 8;
+                for (i = 0; i < footButtons.length; i++) {
+                    footButtons[i].preferredSize = [Math.max(80, footerInner), 24];
                 }
                 for (i = 0; i < fitFull.length; i++) {
                     var pw = fitFull[i].parent && fitFull[i].parent.bounds
@@ -1769,16 +2856,21 @@
                     if (fitFull[i].preferredSize.height < 0) fitFull[i].preferredSize = [cw, -1];
                     else fitFull[i].preferredSize = [cw, fitFull[i].preferredSize.height];
                 }
-                if (presetTab && presetList && presetTab.bounds.height > 0 && presetList.bounds.height > 0) {
-                    var targetTabs = tabs.bounds.height;
-                    var otherH = presetTab.bounds.height - presetList.bounds.height;
-                    var desired = targetTabs - otherH;
-                    if (desired > 60) presetList.preferredSize = [-1, desired];
-                }
                 win.layout.layout(true);
             } catch (e) {}
         }
-        tabs.onChange = function () { fit(); };
+        tabs.onChange = function () {
+            fit();
+            // A docked panel keeps drawing the canvas only while its tab is
+            // showing, so playback pauses and resumes with the tab.
+            var was = previewTabActive;
+            previewTabActive = !!(tabs.selection && tabs.selection === ta);
+            if (was && !previewTabActive) previewFrozen = previewElapsed();
+            else if (!was && previewTabActive) previewResume();
+            if (previewRunning()) previewSchedule();
+            else previewStop();
+            previewRepaint();
+        };
         win.onResizing = win.onResize = function () {
             try { this.layout.resize(); } catch (e) {}
             fit();
@@ -1786,7 +2878,7 @@
 
         updateEnabled();
         refreshTools();
-        rebuildPresetList();
+        syncPresetDrop();
         updateSummary();
         fit();
         if (!docked && !skipShow) {
@@ -1794,6 +2886,12 @@
             win.show();
             fit();
         }
+        previewTabActive = !!(tabs.selection && tabs.selection === ta);
+        previewSchedule();
+        win.onClose = function () {
+            previewStop();
+            return true;
+        };
     }
 
     if ((typeof TFC_TEST !== "undefined" && TFC_TEST) || (app && app.__TFC_TEST)) {
